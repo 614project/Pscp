@@ -1492,6 +1492,7 @@ internal static class TestRunner
         await VerifyLanguageServerSpaceCallSignatureHelpAsync(failures);
         await VerifyLanguageServerRenameRefusalsAsync(failures);
         await VerifyLanguageServerMalformedMessagesAsync(failures);
+        await VerifyLanguageServerLocalHidesDotNetTypeAsync(failures);
         await VerifyLanguageServerDestructuringAndV07InferenceAsync(failures);
         await VerifyCliLargeStdinEarlyExitAsync(workspaceRoot, generatedRoot, failures);
         await VerifyCliTranspilePrintKeepsStdoutCleanAsync(workspaceRoot, generatedRoot, failures);
@@ -3008,6 +3009,26 @@ internal static class TestRunner
         if (!hover.RootElement.TryGetProperty("result", out _))
         {
             failures.Add($"LanguageServerMalformedMessages: hover after the malformed messages failed: {hover.RootElement.GetRawText()}");
+        }
+    }
+
+    // #16: a local named like a .NET type (`Math`) is the local for hover, and a member name after `.` is not
+    // looked up as a top-level type.
+    private static async Task VerifyLanguageServerLocalHidesDotNetTypeAsync(List<string> failures)
+    {
+        await using LspProbeSession session = await LspProbeSession.StartAsync(FindWorkspaceRoot(), NormalizeSource("let Math = 42\n+= Math"));
+        _ = await session.ReadDiagnosticsAsync();
+        using JsonDocument hover = await session.RequestAsync("textDocument/hover", ",\"position\":{\"line\":1,\"character\":4}");
+        string text = hover.RootElement.GetRawText();
+        if (text.Contains("System.Math", StringComparison.Ordinal) || !text.Contains("Math", StringComparison.Ordinal))
+        {
+            failures.Add($"LanguageServerLocalHidesDotNetType: hover on the local `Math` showed {text}");
+        }
+
+        int edits = await session.RequestRenameEditCountAsync(1, 4, "m");
+        if (edits != 2)
+        {
+            failures.Add($"LanguageServerLocalHidesDotNetType: renaming the local `Math` edited {edits} places, expected 2.");
         }
     }
 

@@ -246,14 +246,23 @@ internal sealed partial class PscpAnalyzer
             return;
         }
 
-        if (PscpIntrinsics.BuiltinTypes.Contains(token.Text))
+        // Spec §5.1, §5.2: a member name belongs to its receiver, and a name declared in the file hides a .NET type
+        // or namespace of the same name (`let Math = 42`), so both come before the library lookups.
+        if (IsMemberName(state.Tokens, tokenIndex))
+        {
+            AnalyzeMemberUsage(state, scope, tokenIndex);
+            return;
+        }
+
+        bool declaredInFile = state.TryResolve(scope, token.Text, token.Position, out _);
+        if (!declaredInFile && PscpIntrinsics.BuiltinTypes.Contains(token.Text))
         {
             state.MarkToken(tokenIndex, "type", "defaultLibrary");
             state.SetHover(tokenIndex, $"```pscp\n{token.Text}\n```\n\nBuilt-in PSCP/.NET type.");
             return;
         }
 
-        if (PscpExternalMetadata.TryGetTopLevelEntry(token.Text, out PscpCompletionEntry? externalTopLevel))
+        if (!declaredInFile && PscpExternalMetadata.TryGetTopLevelEntry(token.Text, out PscpCompletionEntry? externalTopLevel))
         {
             state.MarkToken(tokenIndex, PscpExternalMetadata.IsKnownNamespace(token.Text) ? "namespace" : "type", "defaultLibrary");
             if (!string.IsNullOrWhiteSpace(externalTopLevel?.Documentation))
@@ -261,12 +270,6 @@ internal sealed partial class PscpAnalyzer
                 state.SetHover(tokenIndex, externalTopLevel.Documentation!);
             }
 
-            return;
-        }
-
-        if (IsMemberName(state.Tokens, tokenIndex))
-        {
-            AnalyzeMemberUsage(state, scope, tokenIndex);
             return;
         }
 
