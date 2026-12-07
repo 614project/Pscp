@@ -1534,6 +1534,36 @@ internal static class TestRunner
         {
             failures.Add($"IssueRegression #12: expected checked accumulation in sum blocks\n{FormatDiagnostics(sumBlock.Diagnostics)}\nGenerated:\n{sumBlock.CSharpCode}");
         }
+
+        // #18: PSCP2108 is reported once per binding, not once per name.
+        IReadOnlyList<Diagnostic> shadowed = PscpTranspiler.Check(NormalizeSource(
+            """
+            void f() {
+                let x = 1
+                x = 2
+            }
+            let x = 10
+            x = 20
+            += x
+            """));
+        if (shadowed.Count(diagnostic => diagnostic.EffectiveCode == "PSCP2108") != 2)
+        {
+            failures.Add($"IssueRegression #18: expected PSCP2108 for both bindings named `x`\n{FormatDiagnostics(shadowed)}");
+        }
+
+        // #18: a nested collection type is recognized when fully qualified, and `+=` of a queue into a list of
+        // queues adds one element.
+        IReadOnlyList<Diagnostic> nested = PscpTranspiler.Check(NormalizeSource(
+            """
+            List<Queue<int>> qs = []
+            Queue<int> q = []
+            qs += q
+            += qs.Count
+            """));
+        if (nested.Any(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
+        {
+            failures.Add($"IssueRegression #18: `List<Queue<int>> += Queue<int>` was rejected\n{FormatDiagnostics(nested)}");
+        }
     }
 
     private static void VerifyBinaryMinMaxLowering(List<string> failures)

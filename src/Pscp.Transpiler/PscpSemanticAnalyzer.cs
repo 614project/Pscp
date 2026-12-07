@@ -231,6 +231,10 @@ internal static class PscpSemanticAnalyzer
 
         public HashSet<string> MutatedNames { get; } = new(StringComparer.Ordinal);
 
+        // Bindings already reported as PSCP2108; a `Symbol` carries its declaration span, so equal names in
+        // different scopes are different keys.
+        private readonly HashSet<Symbol> _warnedImmutableBindings = [];
+
         public HashSet<string> MutatedImmutableFields { get; } = new(StringComparer.Ordinal);
 
         public HashSet<IdentifierExpression> KeywordNamedReferences { get; } = new(ReferenceEqualityComparer.Instance);
@@ -1498,8 +1502,8 @@ internal static class PscpSemanticAnalyzer
                 element = target.TypeArguments[0];
             }
 
-            bool elementIsCollection = element is ArrayTypeSyntax || element is NamedTypeSyntax { Name: "List" or "HashSet" or "IEnumerable" };
-            if (!elementIsCollection && (valueType is ArrayTypeSyntax || valueType is NamedTypeSyntax { Name: "List" or "HashSet" or "SortedSet" or "IEnumerable" or "LinkedList" or "Queue" or "Stack" }))
+            bool elementIsCollection = element is ArrayTypeSyntax || element is NamedTypeSyntax { TypeArguments.Count: 1 } elementNamed && IsSequenceCollectionName(elementNamed.Name);
+            if (!elementIsCollection && (valueType is ArrayTypeSyntax || valueType is NamedTypeSyntax valueNamed && IsSequenceCollectionName(valueNamed.Name)))
             {
                 string targetText = assignment.Target is IdentifierExpression id ? id.Name : "xs";
                 Error(
@@ -1567,7 +1571,10 @@ internal static class PscpSemanticAnalyzer
                 return;
             }
 
-            if (ReassignedImmutableNames.Add(name))
+            // The name set feeds the emitter's conservative `const` check; the warning is once per binding, so a
+            // modified `x` in one function does not hide the warning for an unrelated `x` elsewhere.
+            ReassignedImmutableNames.Add(name);
+            if (_warnedImmutableBindings.Add(symbol))
             {
                 // Guide §6.3: the range is the modification; the declaration is related information.
                 Diagnostics.Add(new Diagnostic(
@@ -3908,10 +3915,19 @@ internal static class PscpSemanticAnalyzer
             {
                 ArrayTypeSyntax array => array.Depth + CollectionDepth(array.ElementType),
                 NamedTypeSyntax { Name: "string" } => 0,
-                NamedTypeSyntax named when named.TypeArguments.Count == 1 && named.Name is "List" or "LinkedList" or "IEnumerable" or "HashSet" or "SortedSet" or "Queue" or "Stack"
+                NamedTypeSyntax named when named.TypeArguments.Count == 1 && IsSequenceCollectionName(named.Name)
                     => 1 + CollectionDepth(named.TypeArguments[0]),
                 _ => 0,
             };
+
+        // The single-element-type collections, written short (`List`) or fully qualified
+        // (`System.Collections.Generic.List`).
+        private static bool IsSequenceCollectionName(string name)
+        {
+            const string GenericNamespace = "System.Collections.Generic.";
+            string shortName = name.StartsWith(GenericNamespace, StringComparison.Ordinal) ? name[GenericNamespace.Length..] : name;
+            return shortName is "List" or "LinkedList" or "IEnumerable" or "HashSet" or "SortedSet" or "Queue" or "Stack";
+        }
     }
 }
 
