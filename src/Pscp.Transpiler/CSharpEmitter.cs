@@ -2680,16 +2680,17 @@ PSCP source:"
         string fallbackIndexName = EmitLoopBindingPattern(fastFor.IndexTarget, "index");
         _writer.WriteLine("{");
         _writer.Indent();
-        _writer.WriteLine($"int {fallbackIndexName} = 0;");
+        // The index advances at the top of each iteration so that `continue` cannot skip it.
+        _writer.WriteLine($"int {fallbackIndexName} = -1;");
         _writer.WriteLine($"foreach (var {fallbackItemName} in {EmitEnumerable(fastFor.Source)})");
         _writer.WriteLine("{");
         _writer.Indent();
+        _writer.WriteLine($"{fallbackIndexName}++;");
         EmitWithBindingAliases(fastFor.IndexTarget, fallbackIndexName, fastFor.ItemTarget, fallbackItemName, () =>
         {
             EmitStatement(fastFor.Body);
             return 0;
         });
-        _writer.WriteLine($"{fallbackIndexName}++;");
         _writer.Unindent();
         _writer.WriteLine("}");
         _writer.Unindent();

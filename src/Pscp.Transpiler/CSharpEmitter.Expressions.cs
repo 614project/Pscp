@@ -2507,7 +2507,8 @@ internal sealed partial class CSharpEmitter
             return $"foreach (var {itemName} in {EmitEnumerable(source)}) {{ {bodyStatements} }}";
         }
 
-        return $"{{ int {indexName} = 0; foreach (var {itemName} in {EmitEnumerable(source)}) {{ {bodyStatements} {indexName}++; }} }}";
+        // The index advances before the body so that a `continue` in it cannot skip the increment.
+        return $"{{ int {indexName} = -1; foreach (var {itemName} in {EmitEnumerable(source)}) {{ {indexName}++; {bodyStatements} }} }}";
     }
 
     // `new T[n]` for an element type T. The ranks of an array element type follow the length: `new int[n][]`.

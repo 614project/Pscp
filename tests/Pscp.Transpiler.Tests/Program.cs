@@ -1213,6 +1213,21 @@ internal static class TestRunner
                 """,
                 "",
                 "2\n"),
+            new(
+                "IndexedLoopContinueKeepsIndex",
+                """
+                int[] xs = [10, 20, 30]
+                xs -> i, x {
+                    if x == 10 then continue
+                    += (i, x)
+                }
+                for i, x in xs {
+                    if x == 20 then continue
+                    += (i, x)
+                }
+                """,
+                "",
+                "1 20\n2 30\n0 10\n2 30\n"),
         ];
 
         List<string> failures = [];
