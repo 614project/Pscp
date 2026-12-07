@@ -1491,6 +1491,7 @@ internal static class TestRunner
         await VerifyLanguageServerOutlineAndNavigationAsync(failures);
         await VerifyLanguageServerSpaceCallSignatureHelpAsync(failures);
         await VerifyLanguageServerRenameRefusalsAsync(failures);
+        await VerifyLanguageServerMalformedMessagesAsync(failures);
         await VerifyLanguageServerDestructuringAndV07InferenceAsync(failures);
         await VerifyCliLargeStdinEarlyExitAsync(workspaceRoot, generatedRoot, failures);
         await VerifyCliTranspilePrintKeepsStdoutCleanAsync(workspaceRoot, generatedRoot, failures);
@@ -2954,6 +2955,32 @@ internal static class TestRunner
 
     // Guide §10.3: a rename that would collide, or a new name that is not a legal identifier, is refused with
     // a reason rather than silently doing nothing.
+    // #17: a request method sent as a notification (no `id`) gets no response and does not disturb the session;
+    // a non-string `method` is an invalid request.
+    private static async Task VerifyLanguageServerMalformedMessagesAsync(List<string> failures)
+    {
+        await using LspProbeSession session = await LspProbeSession.StartAsync(FindWorkspaceRoot(), NormalizeSource("let xs = [1, 2, 3]\n+= xs"));
+        _ = await session.ReadDiagnosticsAsync();
+
+        string uri = new Uri(Path.Combine(FindWorkspaceRoot(), ".generated-tests", "lsp-probe.pscp")).AbsoluteUri;
+        await session.SendAsync("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\"},\"position\":{\"line\":0,\"character\":4}}}");
+        await session.SendAsync("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\"},\"position\":{\"line\":0,\"character\":4},\"newName\":\"then\"}}");
+        await session.SendAsync("{\"jsonrpc\":\"2.0\",\"id\":900,\"method\":123}");
+        using (JsonDocument invalid = await session.ReadResponseAsync(900))
+        {
+            if (!invalid.RootElement.TryGetProperty("error", out JsonElement error) || error.GetProperty("code").GetInt32() != -32600)
+            {
+                failures.Add($"LanguageServerMalformedMessages: expected -32600 for a non-string method, got {invalid.RootElement.GetRawText()}");
+            }
+        }
+
+        using JsonDocument hover = await session.RequestAsync("textDocument/hover", ",\"position\":{\"line\":0,\"character\":4}");
+        if (!hover.RootElement.TryGetProperty("result", out _))
+        {
+            failures.Add($"LanguageServerMalformedMessages: hover after the malformed messages failed: {hover.RootElement.GetRawText()}");
+        }
+    }
+
     private static async Task VerifyLanguageServerRenameRefusalsAsync(List<string> failures)
     {
         const string source = """
@@ -4288,7 +4315,7 @@ internal static class TestRunner
             _process.Dispose();
         }
 
-        private async Task SendAsync(string json)
+        public async Task SendAsync(string json)
         {
             byte[] body = Encoding.UTF8.GetBytes(json);
             byte[] header = Encoding.ASCII.GetBytes($"Content-Length: {body.Length}\r\n\r\n");
