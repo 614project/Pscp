@@ -145,9 +145,11 @@ static partial class PscpCli
             sourceText,
             CreateTranspilationOptions(source.SourcePath, sourceText, options, suffix: null));
 
-        foreach (string line in FormatDiagnostics(result.Diagnostics, sourceText))
+        // With `--print`, standard output carries only the generated C#, so diagnostics go to standard error.
+        TextWriter messages = options.Print ? Console.Error : Console.Out;
+        foreach (string line in FormatDiagnostics(ReportedDiagnostics(result.Diagnostics), sourceText))
         {
-            Console.WriteLine(line);
+            messages.WriteLine(line);
         }
 
         if (HasErrors(result.Diagnostics))
@@ -185,7 +187,7 @@ static partial class PscpCli
         // `pscp run` keeps standard output for the program: diagnostics and build messages go to standard error.
         TextWriter messages = runAfterBuild ? Console.Error : Console.Out;
         GeneratedProgram generated = await GenerateProgramAsync(source.SourcePath, options);
-        foreach (string line in FormatDiagnostics(generated.Diagnostics, generated.SourceText))
+        foreach (string line in FormatDiagnostics(ReportedDiagnostics(generated.Diagnostics), generated.SourceText))
         {
             messages.WriteLine(line);
         }

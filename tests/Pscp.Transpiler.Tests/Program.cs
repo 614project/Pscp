@@ -1493,6 +1493,7 @@ internal static class TestRunner
         await VerifyLanguageServerRenameRefusalsAsync(failures);
         await VerifyLanguageServerDestructuringAndV07InferenceAsync(failures);
         await VerifyCliLargeStdinEarlyExitAsync(workspaceRoot, generatedRoot, failures);
+        await VerifyCliTranspilePrintKeepsStdoutCleanAsync(workspaceRoot, generatedRoot, failures);
 
         if (failures.Count > 0)
         {
@@ -3448,6 +3449,34 @@ internal static class TestRunner
         if (run.ExitCode != 0 || NormalizeOutput(run.StdOut).Trim() != "42")
         {
             failures.Add($"CliLargeStdinEarlyExit: expected exit code 0 and output '42', got exit {run.ExitCode}\nSTDOUT:\n{run.StdOut}\nSTDERR:\n{run.StdErr}");
+        }
+    }
+
+    // #21: `pscp transpile --print` keeps standard output for the generated C#; warnings go to standard error.
+    private static async Task VerifyCliTranspilePrintKeepsStdoutCleanAsync(string workspaceRoot, string generatedRoot, List<string> failures)
+    {
+        string cliDll = Path.Combine(workspaceRoot, "src", "Pscp.Cli", "bin", "Debug", "net10.0", "pscp.dll");
+        string testDir = Path.Combine(generatedRoot, "CliTranspilePrintTest");
+        if (Directory.Exists(testDir))
+        {
+            Directory.Delete(testDir, recursive: true);
+        }
+
+        Directory.CreateDirectory(testDir);
+        string sourcePath = Path.Combine(testDir, "main.pscp");
+        await File.WriteAllTextAsync(sourcePath, "let x = 100\nx = 200\n+= x\n", Encoding.UTF8);
+
+        ProcessResult transpile = await RunDotnetAsync(
+            $"\"{cliDll}\" transpile \"{sourcePath}\" --print",
+            testDir,
+            string.Empty);
+
+        if (transpile.ExitCode != 0
+            || !transpile.StdOut.TrimStart().StartsWith("using System;", StringComparison.Ordinal)
+            || transpile.StdOut.Contains("PSCP2108", StringComparison.Ordinal)
+            || !transpile.StdErr.Contains("warning PSCP2108", StringComparison.Ordinal))
+        {
+            failures.Add($"CliTranspilePrint: expected C# alone on stdout and the warning on stderr, got exit {transpile.ExitCode}\nSTDOUT:\n{transpile.StdOut}\nSTDERR:\n{transpile.StdErr}");
         }
     }
 
