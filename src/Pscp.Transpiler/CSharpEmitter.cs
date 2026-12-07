@@ -2261,6 +2261,15 @@ internal sealed partial class CSharpEmitter
     {
         string itemName = ChooseBindingName(aggregation.ItemTarget, "item");
         string? indexName = aggregation.IndexTarget is null ? null : ChooseBindingName(aggregation.IndexTarget, "index");
+
+        // While the loop is emitted, the bindings resolve to their loop variables (`__pscp_itemN`), so a binding
+        // that shares its name with an outer variable or with the declared target is never redeclared (CS0136).
+        return EmitWithBindingAliases(aggregation.IndexTarget, indexName, aggregation.ItemTarget, itemName,
+            () => EmitLoweredAggregationDeclarationBody(name, typeText, declaredType, aggregation, itemName, indexName));
+    }
+
+    private bool EmitLoweredAggregationDeclarationBody(string name, string typeText, TypeSyntax declaredType, AggregationExpression aggregation, string itemName, string? indexName)
+    {
         string aliases = EmitBindingAliasStatements(aggregation.IndexTarget, indexName, aggregation.ItemTarget, itemName);
         string prefix = string.IsNullOrWhiteSpace(aliases) ? string.Empty : aliases + " ";
         string wherePrefix = aggregation.WhereExpression is null ? string.Empty : $"if (!({EmitExpression(aggregation.WhereExpression)})) continue; ";
@@ -2272,7 +2281,7 @@ internal sealed partial class CSharpEmitter
                 _writer.WriteLine(EmitLoopOverSource(
                     aggregation.Source,
                     itemName,
-                    EmitAggregationBodyValueStatement(aggregation.Body, prefix, wherePrefix, valueExpression => $"{name} += {valueExpression};"),
+                    EmitAggregationBodyValueStatement(aggregation.Body, prefix, wherePrefix, valueExpression => AccumulateStatement(name, valueExpression, declaredType)),
                     indexName));
                 return true;
             case "count":

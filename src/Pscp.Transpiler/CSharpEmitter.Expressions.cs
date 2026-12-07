@@ -39,7 +39,7 @@ internal sealed partial class CSharpEmitter
             NewArrayExpression newArray => EmitNewArrayExpression(newArray),
             TargetTypedNewArrayExpression targetTypedNewArray => EmitTargetTypedNewArrayExpression(targetTypedNewArray, targetTypeHint),
             CollectionExpression collection => EmitCollectionExpression(collection, targetTypeHint),
-            AggregationExpression aggregation => EmitAggregationExpression(aggregation),
+            AggregationExpression aggregation => EmitAggregationExpression(aggregation, targetTypeHint),
             GeneratorExpression generator => EmitBuilderEnumerable(new BuilderElement(generator.Source, generator.IndexTarget, generator.ItemTarget, generator.Body)),
             // `new T[] { a, b }` is parsed as the collection `[a, b]` with the array type stated.
             CastExpression { Operand: CollectionExpression typedCollection } typedArray => EmitCollectionExpression(typedCollection, NormalizeSizedType(typedArray.Type)),
@@ -1219,11 +1219,21 @@ internal sealed partial class CSharpEmitter
         };
     }
 
-    private string EmitAggregationExpression(AggregationExpression aggregation)
+    private string EmitAggregationExpression(AggregationExpression aggregation, TypeSyntax? targetTypeHint = null)
     {
-        return TryEmitDirectAggregationExpression(aggregation, out string? emitted)
-            ? emitted!
-            : EmitFallbackAggregationExpression(aggregation);
+        // `long total = sum { ... }` accumulates in the target type, like the `sum` intrinsic (§22.6).
+        TypeSyntax? savedIntrinsicTarget = _intrinsicTarget;
+        _intrinsicTarget = targetTypeHint;
+        try
+        {
+            return TryEmitDirectAggregationExpression(aggregation, out string? emitted)
+                ? emitted!
+                : EmitFallbackAggregationExpression(aggregation);
+        }
+        finally
+        {
+            _intrinsicTarget = savedIntrinsicTarget;
+        }
     }
 
     private static string EmitAggregationTerminal(string name, string sequence, string selector)
@@ -3280,8 +3290,10 @@ internal sealed partial class CSharpEmitter
                         return false;
                     }
 
+                    // Checked in Debug and widened to a `long` target like the `sum` intrinsic (§22.6, §29.2).
+                    resultType = WidenAccumulator(resultType);
                     string sumName = NextTemporary("sum");
-                    string loop = EmitLoopOverSource(aggregation.Source, itemName, $"{prefix}{wherePrefix}{sumName} += {EmitExpression(aggregation.Body)};", indexName);
+                    string loop = EmitLoopOverSource(aggregation.Source, itemName, $"{prefix}{wherePrefix}{AccumulateStatement(sumName, EmitExpression(aggregation.Body), resultType)}", indexName);
                     result = EmitValueBlock($"{EmitType(resultType)} {sumName} = default; {loop} return {sumName};");
                     return true;
                 }

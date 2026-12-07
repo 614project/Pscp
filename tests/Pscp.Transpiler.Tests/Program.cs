@@ -1270,6 +1270,18 @@ internal static class TestRunner
                 """,
                 "",
                 "10000000000 none\n7\n3000000000004\n"),
+            new(
+                "SumBlockAliasesAndWidening",
+                """
+                int[] xs = [2000000000, 2000000000]
+                long s1 = sum { for x in xs do x }
+                let x = (sum { for x in xs do (long x) })
+                += s1
+                += x
+                += sum { for i, x in xs do i }
+                """,
+                "",
+                "4000000000\n4000000000\n1\n"),
         ];
 
         List<string> failures = [];
@@ -1448,6 +1460,7 @@ internal static class TestRunner
         VerifyCodeReviewDiagnostics(failures);
         VerifyIntrinsicCatalogsAgree(failures);
         VerifyConditionalAssignment(failures);
+        VerifyIssueRegressionShapes(failures);
         await VerifyLanguageServerDiagnosticsAndIntrinsicCompletionAsync(failures);
         await VerifyLanguageServerDotNetCompletionAsync(failures);
         await VerifyLanguageServerCollectionCompletionRenameAndFreshDiagnosticsAsync(failures);
@@ -1476,6 +1489,29 @@ internal static class TestRunner
         return 0;
     }
 
+
+    // Generated-code shapes for fixes to reported issues whose behavior a run in the test harness cannot show.
+    private static void VerifyIssueRegressionShapes(List<string> failures)
+    {
+        // #12: `sum { for ... }` accumulates through the Debug-checked `__PscpSeq.add`, in both the declaration
+        // and the expression lowering.
+        TranspilationResult sumBlock = PscpTranspiler.Transpile(
+            NormalizeSource(
+                """
+                int[] xs = [2000000000, 2000000000]
+                int total = sum { for x in xs do x }
+                += total
+                += 1 + sum { for x in xs do x }
+                """),
+            new TranspilationOptions("Pscp.Generated", "SumBlockCheckedProgram"));
+        string sumBlockCode = GetUserCodePortion(sumBlock.CSharpCode);
+        if (Reported(sumBlock.Diagnostics).Count > 0
+            || sumBlockCode.Contains("+= ", StringComparison.Ordinal)
+            || Regex.Matches(sumBlockCode, @"__PscpSeq\.add\(").Count < 2)
+        {
+            failures.Add($"IssueRegression #12: expected checked accumulation in sum blocks\n{FormatDiagnostics(sumBlock.Diagnostics)}\nGenerated:\n{sumBlock.CSharpCode}");
+        }
+    }
 
     private static void VerifyBinaryMinMaxLowering(List<string> failures)
     {
