@@ -297,13 +297,30 @@ internal sealed partial class CSharpEmitter
                 return indexed;
             }
 
+            // `getBox().Val >= v`: a member of an object that is computed. The member may be a property, which
+            // cannot be passed by `ref`, so the receiver goes to a temporary; it refers to the same object.
+            if (assignment.Target is MemberAccessExpression { IsNullConditional: false } member
+                && _semantic?.GetExpressionType(member.Receiver) is TypeSyntax receiverType
+                and not NamedTypeSyntax { Name: "object" or "var" or "void" }
+                && !IsValueTypeLike(receiverType))
+            {
+                string receiver = NextTemporary("receiver");
+                string memberTarget = $"{receiver}.{EmitMemberName(member.Receiver, member.MemberName)}";
+                return $"{{ var {receiver} = {EmitExpression(member.Receiver)}; {EmitConditionalAssignmentToPlace(memberTarget, assignment.Value, type, preferLower)}; }}";
+            }
+
             // A field, a local or an array element: passing it by `ref` evaluates its receiver and index once.
             string helper = preferLower ? "chmin" : "chmax";
             return $"__PscpSeq.{helper}(ref {EmitAssignmentTarget(assignment.Target)}, {EmitExpression(assignment.Value, type)})";
         }
 
-        string target = EmitAssignmentTarget(assignment.Target);
-        string value = EmitExpression(assignment.Value, type);
+        return EmitConditionalAssignmentToPlace(EmitAssignmentTarget(assignment.Target), assignment.Value, type, preferLower);
+    }
+
+    // The conditional assignment to a place that can be emitted twice (`target` is its C# text).
+    private string EmitConditionalAssignmentToPlace(string target, Expression valueExpression, TypeSyntax? type, bool preferLower)
+    {
+        string value = EmitExpression(valueExpression, type);
         if (type is null)
         {
             // The static type is not known here (a property, say): the default-order `min` / `max` helper keeps
@@ -311,7 +328,7 @@ internal sealed partial class CSharpEmitter
             return $"{target} = __PscpSeq.{(preferLower ? "min" : "max")}({target}, {value})";
         }
 
-        if (assignment.Value is LiteralExpression or IdentifierExpression)
+        if (valueExpression is LiteralExpression or IdentifierExpression)
         {
             return $"if ({EmitPreferredComparison(value, target, type, preferLower)}) {target} = {value}";
         }

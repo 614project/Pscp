@@ -1282,6 +1282,27 @@ internal static class TestRunner
                 """,
                 "",
                 "4000000000\n4000000000\n1\n"),
+            new(
+                "ConditionalAssignmentToComputedReceiverMember",
+                """
+                public class Box {
+                    public mut int _v = 10
+                    public int Val { get => _v; set => _v = value }
+                    public mut int F = 10
+                }
+                Box b = new Box()
+                Box getBox() => b
+                getBox().Val <=< 5
+                += b.Val
+                getBox().Val >=> 7
+                += b.Val
+                getBox().F >=> 30
+                += b.F
+                getBox().F <=< 30
+                += b.F
+                """,
+                "",
+                "10\n7\n10\n30\n"),
         ];
 
         List<string> failures = [];
