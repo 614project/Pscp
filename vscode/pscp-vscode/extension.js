@@ -1791,6 +1791,7 @@ function fromCompletionList(result) {
 
     return completion;
   });
+}
 
 // `documentation` is either a plain string or a MarkupContent (guide §14.1).
 function fromMarkupContent(value) {
@@ -1803,7 +1804,6 @@ function fromMarkupContent(value) {
   }
 
   return value.kind === 'markdown' ? new vscode.MarkdownString(value.value) : value.value;
-}
 }
 
 function fromHover(result) {
@@ -2120,5 +2120,12 @@ function mapCompletionKind(kind) {
 
 module.exports = {
   activate,
-  deactivate
+  deactivate,
+  // Protocol-to-VS Code converters, exercised by test/smoke.js.
+  _converters: {
+    fromCompletionList,
+    fromHover,
+    fromInlayHints,
+    fromMarkupContent
+  }
 };

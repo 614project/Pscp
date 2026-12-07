@@ -26,6 +26,11 @@ jobs:
         run: dotnet build Pscp.slnx -c Debug
       - name: Transpiler, sample-program and language-server tests
         run: dotnet run --project tests/Pscp.Transpiler.Tests -c Debug --no-build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: VS Code extension smoke test
+        run: node vscode/pscp-vscode/test/smoke.js
 
   installer:
     name: Build Windows installer project
