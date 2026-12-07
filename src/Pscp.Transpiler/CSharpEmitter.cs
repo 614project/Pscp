@@ -2218,8 +2218,10 @@ internal sealed partial class CSharpEmitter
 
         // `sort` copies and sorts in place when an unstable sort cannot be observed: numbers other than `decimal`
         // (equal values print alike), `char`, `bool`, and strings in ordinal order. Other element types use the
-        // stable runtime sort (spec §24).
+        // stable runtime sort (spec §24). `Array.Sort` needs the declared variable to be an array itself: an
+        // `IEnumerable<T>` or `List<T>` target takes the general lowering.
         if (intrinsicName == "sort"
+            && declaredType is ArrayTypeSyntax
             && TryGetSourceOnlyCall(receiver, call.Arguments, out Expression? sortSource)
             && GetCollectionElementType(declaredType) is NamedTypeSyntax { TypeArguments.Count: 0 } sortElement
             && (sortElement.Name == "bool" || (sortElement.Name != "decimal" && GetOrderKind(sortElement) is OrderKind.Numeric or OrderKind.String)))

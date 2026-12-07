@@ -1240,6 +1240,20 @@ internal static class TestRunner
                 """,
                 "",
                 "1410065408\n100\n"),
+            new(
+                "SortIntoNonArrayDeclaration",
+                """
+                int[] xs = [3, 1, 2]
+                IEnumerable<int> s = xs.sort()
+                += s.count()
+                IReadOnlyList<int> r = xs.sort()
+                += r[0]
+                int[] a = xs.sort()
+                += a
+                += xs
+                """,
+                "",
+                "3\n1\n1 2 3\n3 1 2\n"),
         ];
 
         List<string> failures = [];
