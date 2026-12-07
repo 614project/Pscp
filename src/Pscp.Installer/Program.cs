@@ -823,8 +823,25 @@ internal static class PscpInstaller
             return false;
         }
 
-        File.Delete(listPath);
-        RemoveEmptyDirectories(normalizedDirectory);
+        try
+        {
+            File.Delete(listPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        // Every installed file is gone. A retry without the file list would take the legacy path and delete the
+        // whole directory, so a directory that cannot be removed yet is left behind instead.
+        try
+        {
+            RemoveEmptyDirectories(normalizedDirectory);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
         return true;
     }
 
@@ -985,8 +1002,10 @@ internal static class PscpInstaller
                     return true;
                 }
             }
-            catch when (attempt + 1 < attempts)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                // A file is still in use or locked: retry, and report `false` after the last attempt so callers
+                // such as the uninstall loop can try again instead of failing on the exception.
             }
 
             if (delayMilliseconds > 0)
