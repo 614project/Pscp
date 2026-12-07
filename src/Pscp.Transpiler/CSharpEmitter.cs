@@ -1129,6 +1129,15 @@ internal sealed partial class CSharpEmitter
         if (declaration.Targets.Count == 1 && declaration.Targets[0] is TupleTarget tupleTarget)
         {
             string initializer = declaration.Initializer is null ? "default!" : EmitExpression(declaration.Initializer, declaration.ExplicitType);
+            // `(long x, string? s) = e` keeps its element types (spec §9.5); only an untyped pattern uses `var`.
+            if (declaration.ExplicitType is not null
+                && NormalizeSizedTypeOrNull(declaration.ExplicitType) is TupleTypeSyntax tupleType
+                && tupleType.Elements.Count == tupleTarget.Elements.Count)
+            {
+                _writer.WriteLine($"{EmitTypedBindingPattern(tupleTarget, tupleType)} = {initializer};");
+                return;
+            }
+
             _writer.WriteLine($"var {EmitBindingPattern(tupleTarget)} = {initializer};");
             return;
         }

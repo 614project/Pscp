@@ -1254,6 +1254,22 @@ internal static class TestRunner
                 """,
                 "",
                 "3\n1\n1 2 3\n3 1 2\n"),
+            new(
+                "TypedTupleDeconstructionKeepsTypes",
+                """
+                mut (long x, string? s) = (1, null)
+                x = 10000000000L
+                += (x, s ?? "none")
+                (int p, int _) = (7, 8)
+                += p
+                void f() {
+                    (long q, int w) = (3, 4)
+                    += q * 1000000000000L + w
+                }
+                f()
+                """,
+                "",
+                "10000000000 none\n7\n3000000000004\n"),
         ];
 
         List<string> failures = [];
