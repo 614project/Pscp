@@ -1228,6 +1228,18 @@ internal static class TestRunner
                 """,
                 "",
                 "1 20\n2 30\n0 10\n2 30\n"),
+            new(
+                "ShadowedConstArithmeticIsUnchecked",
+                """
+                let x = 10
+                if true {
+                    let x = 100000
+                    += x * x
+                }
+                += x * x
+                """,
+                "",
+                "1410065408\n100\n"),
         ];
 
         List<string> failures = [];

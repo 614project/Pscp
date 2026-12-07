@@ -160,9 +160,9 @@ internal sealed partial class CSharpEmitter
         => expression switch
         {
             LiteralExpression { Kind: LiteralKind.Integer or LiteralKind.Char or LiteralKind.Float } => true,
-            IdentifierExpression identifier => _semantic?.GetReferenceRename(identifier) is null
-                && !IsIdentifierAliasActive(identifier.Name)
-                && _constNames.Contains(identifier.Name),
+            // A shadowing binding is emitted under its renamed name (`const int __pscp_x_1`), so look up that name.
+            IdentifierExpression identifier => !IsIdentifierAliasActive(identifier.Name)
+                && _constNames.Contains(_semantic?.GetReferenceRename(identifier) ?? identifier.Name),
             MemberAccessExpression { Receiver: IdentifierExpression { Name: "int" or "long" or "uint" or "ulong" or "short" or "ushort" or "byte" or "sbyte" or "char" }, MemberName: "MaxValue" or "MinValue" } => true,
             UnaryExpression { Operator: UnaryOperator.Plus or UnaryOperator.Negate or UnaryOperator.Peek } unary => IsCSharpConstant(unary.Operand),
             BinaryExpression binary => binary.Operator is not (BinaryOperator.PipeLeft or BinaryOperator.PipeRight or BinaryOperator.Spaceship or BinaryOperator.Coalesce)
