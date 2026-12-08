@@ -1190,7 +1190,7 @@ internal sealed partial class CSharpEmitter
             || declaration.Initializer is null
             || declaration.Targets.Count != 1
             || declaration.Targets[0] is not NameTarget nameTarget
-            || _semantic?.ReassignedImmutableNames.Contains(nameTarget.Name) == true)
+            || _semantic?.IsReassignedImmutable(nameTarget) == true)
         {
             return false;
         }

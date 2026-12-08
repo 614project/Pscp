@@ -1303,6 +1303,22 @@ internal static class TestRunner
                 """,
                 "",
                 "10\n7\n10\n30\n"),
+            new(
+                "ShadowedReassignedBindingKeepsOuterConst",
+                """
+                let x = 10
+                if true {
+                    let x = 1
+                    x = 2
+                    += x
+                }
+                += x * 3
+                """,
+                "",
+                "2\n30\n")
+            {
+                ExpectedWarnings = ["immutable"],
+            },
         ];
 
         List<string> failures = [];
@@ -1550,6 +1566,39 @@ internal static class TestRunner
         if (shadowed.Count(diagnostic => diagnostic.EffectiveCode == "PSCP2108") != 2)
         {
             failures.Add($"IssueRegression #18: expected PSCP2108 for both bindings named `x`\n{FormatDiagnostics(shadowed)}");
+        }
+
+        // #18: conditional assignment needs a default order (spec §25.1) through tuples and for collections.
+        IReadOnlyList<Diagnostic> ordering = PscpTranspiler.Check(NormalizeSource(
+            """
+            mut List<int> a = []
+            a >=> [1]
+            mut (int, List<int>) t = (1, [])
+            t <=< (2, [])
+            mut (int, string) ok = (1, "a")
+            ok >=> (0, "b")
+            += ok
+            """));
+        if (ordering.Count(diagnostic => diagnostic.EffectiveCode == "PSCP2502") != 2)
+        {
+            failures.Add($"IssueRegression #18: expected PSCP2502 for the list and the tuple holding a list only\n{FormatDiagnostics(ordering)}");
+        }
+
+        string constLowering = GetUserCodePortion(PscpTranspiler.Transpile(
+            NormalizeSource(
+                """
+                let x = 10
+                if true {
+                    let x = 1
+                    x = 2
+                    += x
+                }
+                += x * 3
+                """),
+            new TranspilationOptions("Pscp.Generated", "ConstPerDeclarationProgram")).CSharpCode);
+        if (!constLowering.Contains("const int x = 10;", StringComparison.Ordinal))
+        {
+            failures.Add($"IssueRegression #18: a reassigned inner `x` kept the outer `x` from becoming const\nGenerated:\n{constLowering}");
         }
 
         // #18: a nested collection type is recognized when fully qualified, and `+=` of a queue into a list of

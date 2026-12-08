@@ -131,7 +131,7 @@ public enum HelperEmissionMode
 public static class PscpVersionInfo
 {
     public const string LanguageVersion = "0.7";
-    public const string ToolVersion = "0.7.1";
+    public const string ToolVersion = "0.7.2";
 }
 
 // `Code` identifies the diagnostic kind (PSCPxxxx, see DiagnosticCodes). `RelatedSpan` points at a related location
