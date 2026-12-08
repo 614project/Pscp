@@ -2,7 +2,7 @@
 
 PSCP 언어를 제공하기 위한 도구들(트랜스파일러, 언어 서버, 확장 등)이 준비되어 있는 저장소입니다.
 
-현재 언어 버전은 **0.7**이고 도구 버전은 **0.7.1**입니다. 규범 문서는 [`docs/pscp_v_0_7_spec.md`](docs/pscp_v_0_7_spec.md)이며, 0.6에서 무엇이 바뀌었는지는 [`docs/pscp_v_0_7_changes.md`](docs/pscp_v_0_7_changes.md)에 있습니다.
+현재 언어 버전은 **0.7**이고 도구 버전은 **0.7.2**입니다. 규범 문서는 [`docs/pscp_v_0_7_spec.md`](docs/pscp_v_0_7_spec.md)이며, 0.6에서 무엇이 바뀌었는지는 [`docs/pscp_v_0_7_changes.md`](docs/pscp_v_0_7_changes.md)에 있습니다.
 
 ## 🚀 PSCP 언어 소개
 
