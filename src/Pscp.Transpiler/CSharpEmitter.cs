@@ -1129,6 +1129,15 @@ internal sealed partial class CSharpEmitter
         if (declaration.Targets.Count == 1 && declaration.Targets[0] is TupleTarget tupleTarget)
         {
             string initializer = declaration.Initializer is null ? "default!" : EmitExpression(declaration.Initializer, declaration.ExplicitType);
+            // `(long x, string? s) = e` keeps its element types (spec §9.5); only an untyped pattern uses `var`.
+            if (declaration.ExplicitType is not null
+                && NormalizeSizedTypeOrNull(declaration.ExplicitType) is TupleTypeSyntax tupleType
+                && tupleType.Elements.Count == tupleTarget.Elements.Count)
+            {
+                _writer.WriteLine($"{EmitTypedBindingPattern(tupleTarget, tupleType)} = {initializer};");
+                return;
+            }
+
             _writer.WriteLine($"var {EmitBindingPattern(tupleTarget)} = {initializer};");
             return;
         }
@@ -2218,8 +2227,10 @@ internal sealed partial class CSharpEmitter
 
         // `sort` copies and sorts in place when an unstable sort cannot be observed: numbers other than `decimal`
         // (equal values print alike), `char`, `bool`, and strings in ordinal order. Other element types use the
-        // stable runtime sort (spec §24).
+        // stable runtime sort (spec §24). `Array.Sort` needs the declared variable to be an array itself: an
+        // `IEnumerable<T>` or `List<T>` target takes the general lowering.
         if (intrinsicName == "sort"
+            && declaredType is ArrayTypeSyntax
             && TryGetSourceOnlyCall(receiver, call.Arguments, out Expression? sortSource)
             && GetCollectionElementType(declaredType) is NamedTypeSyntax { TypeArguments.Count: 0 } sortElement
             && (sortElement.Name == "bool" || (sortElement.Name != "decimal" && GetOrderKind(sortElement) is OrderKind.Numeric or OrderKind.String)))
@@ -2250,6 +2261,15 @@ internal sealed partial class CSharpEmitter
     {
         string itemName = ChooseBindingName(aggregation.ItemTarget, "item");
         string? indexName = aggregation.IndexTarget is null ? null : ChooseBindingName(aggregation.IndexTarget, "index");
+
+        // While the loop is emitted, the bindings resolve to their loop variables (`__pscp_itemN`), so a binding
+        // that shares its name with an outer variable or with the declared target is never redeclared (CS0136).
+        return EmitWithBindingAliases(aggregation.IndexTarget, indexName, aggregation.ItemTarget, itemName,
+            () => EmitLoweredAggregationDeclarationBody(name, typeText, declaredType, aggregation, itemName, indexName));
+    }
+
+    private bool EmitLoweredAggregationDeclarationBody(string name, string typeText, TypeSyntax declaredType, AggregationExpression aggregation, string itemName, string? indexName)
+    {
         string aliases = EmitBindingAliasStatements(aggregation.IndexTarget, indexName, aggregation.ItemTarget, itemName);
         string prefix = string.IsNullOrWhiteSpace(aliases) ? string.Empty : aliases + " ";
         string wherePrefix = aggregation.WhereExpression is null ? string.Empty : $"if (!({EmitExpression(aggregation.WhereExpression)})) continue; ";
@@ -2261,7 +2281,7 @@ internal sealed partial class CSharpEmitter
                 _writer.WriteLine(EmitLoopOverSource(
                     aggregation.Source,
                     itemName,
-                    EmitAggregationBodyValueStatement(aggregation.Body, prefix, wherePrefix, valueExpression => $"{name} += {valueExpression};"),
+                    EmitAggregationBodyValueStatement(aggregation.Body, prefix, wherePrefix, valueExpression => AccumulateStatement(name, valueExpression, declaredType)),
                     indexName));
                 return true;
             case "count":
@@ -2680,16 +2700,17 @@ PSCP source:"
         string fallbackIndexName = EmitLoopBindingPattern(fastFor.IndexTarget, "index");
         _writer.WriteLine("{");
         _writer.Indent();
-        _writer.WriteLine($"int {fallbackIndexName} = 0;");
+        // The index advances at the top of each iteration so that `continue` cannot skip it.
+        _writer.WriteLine($"int {fallbackIndexName} = -1;");
         _writer.WriteLine($"foreach (var {fallbackItemName} in {EmitEnumerable(fastFor.Source)})");
         _writer.WriteLine("{");
         _writer.Indent();
+        _writer.WriteLine($"{fallbackIndexName}++;");
         EmitWithBindingAliases(fastFor.IndexTarget, fallbackIndexName, fastFor.ItemTarget, fallbackItemName, () =>
         {
             EmitStatement(fastFor.Body);
             return 0;
         });
-        _writer.WriteLine($"{fallbackIndexName}++;");
         _writer.Unindent();
         _writer.WriteLine("}");
         _writer.Unindent();

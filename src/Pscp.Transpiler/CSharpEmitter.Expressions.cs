@@ -39,7 +39,7 @@ internal sealed partial class CSharpEmitter
             NewArrayExpression newArray => EmitNewArrayExpression(newArray),
             TargetTypedNewArrayExpression targetTypedNewArray => EmitTargetTypedNewArrayExpression(targetTypedNewArray, targetTypeHint),
             CollectionExpression collection => EmitCollectionExpression(collection, targetTypeHint),
-            AggregationExpression aggregation => EmitAggregationExpression(aggregation),
+            AggregationExpression aggregation => EmitAggregationExpression(aggregation, targetTypeHint),
             GeneratorExpression generator => EmitBuilderEnumerable(new BuilderElement(generator.Source, generator.IndexTarget, generator.ItemTarget, generator.Body)),
             // `new T[] { a, b }` is parsed as the collection `[a, b]` with the array type stated.
             CastExpression { Operand: CollectionExpression typedCollection } typedArray => EmitCollectionExpression(typedCollection, NormalizeSizedType(typedArray.Type)),
@@ -160,9 +160,9 @@ internal sealed partial class CSharpEmitter
         => expression switch
         {
             LiteralExpression { Kind: LiteralKind.Integer or LiteralKind.Char or LiteralKind.Float } => true,
-            IdentifierExpression identifier => _semantic?.GetReferenceRename(identifier) is null
-                && !IsIdentifierAliasActive(identifier.Name)
-                && _constNames.Contains(identifier.Name),
+            // A shadowing binding is emitted under its renamed name (`const int __pscp_x_1`), so look up that name.
+            IdentifierExpression identifier => !IsIdentifierAliasActive(identifier.Name)
+                && _constNames.Contains(_semantic?.GetReferenceRename(identifier) ?? identifier.Name),
             MemberAccessExpression { Receiver: IdentifierExpression { Name: "int" or "long" or "uint" or "ulong" or "short" or "ushort" or "byte" or "sbyte" or "char" }, MemberName: "MaxValue" or "MinValue" } => true,
             UnaryExpression { Operator: UnaryOperator.Plus or UnaryOperator.Negate or UnaryOperator.Peek } unary => IsCSharpConstant(unary.Operand),
             BinaryExpression binary => binary.Operator is not (BinaryOperator.PipeLeft or BinaryOperator.PipeRight or BinaryOperator.Spaceship or BinaryOperator.Coalesce)
@@ -297,13 +297,30 @@ internal sealed partial class CSharpEmitter
                 return indexed;
             }
 
+            // `getBox().Val >= v`: a member of an object that is computed. The member may be a property, which
+            // cannot be passed by `ref`, so the receiver goes to a temporary; it refers to the same object.
+            if (assignment.Target is MemberAccessExpression { IsNullConditional: false } member
+                && _semantic?.GetExpressionType(member.Receiver) is TypeSyntax receiverType
+                and not NamedTypeSyntax { Name: "object" or "var" or "void" }
+                && !IsValueTypeLike(receiverType))
+            {
+                string receiver = NextTemporary("receiver");
+                string memberTarget = $"{receiver}.{EmitMemberName(member.Receiver, member.MemberName)}";
+                return $"{{ var {receiver} = {EmitExpression(member.Receiver)}; {EmitConditionalAssignmentToPlace(memberTarget, assignment.Value, type, preferLower)}; }}";
+            }
+
             // A field, a local or an array element: passing it by `ref` evaluates its receiver and index once.
             string helper = preferLower ? "chmin" : "chmax";
             return $"__PscpSeq.{helper}(ref {EmitAssignmentTarget(assignment.Target)}, {EmitExpression(assignment.Value, type)})";
         }
 
-        string target = EmitAssignmentTarget(assignment.Target);
-        string value = EmitExpression(assignment.Value, type);
+        return EmitConditionalAssignmentToPlace(EmitAssignmentTarget(assignment.Target), assignment.Value, type, preferLower);
+    }
+
+    // The conditional assignment to a place that can be emitted twice (`target` is its C# text).
+    private string EmitConditionalAssignmentToPlace(string target, Expression valueExpression, TypeSyntax? type, bool preferLower)
+    {
+        string value = EmitExpression(valueExpression, type);
         if (type is null)
         {
             // The static type is not known here (a property, say): the default-order `min` / `max` helper keeps
@@ -311,7 +328,7 @@ internal sealed partial class CSharpEmitter
             return $"{target} = __PscpSeq.{(preferLower ? "min" : "max")}({target}, {value})";
         }
 
-        if (assignment.Value is LiteralExpression or IdentifierExpression)
+        if (valueExpression is LiteralExpression or IdentifierExpression)
         {
             return $"if ({EmitPreferredComparison(value, target, type, preferLower)}) {target} = {value}";
         }
@@ -1219,11 +1236,21 @@ internal sealed partial class CSharpEmitter
         };
     }
 
-    private string EmitAggregationExpression(AggregationExpression aggregation)
+    private string EmitAggregationExpression(AggregationExpression aggregation, TypeSyntax? targetTypeHint = null)
     {
-        return TryEmitDirectAggregationExpression(aggregation, out string? emitted)
-            ? emitted!
-            : EmitFallbackAggregationExpression(aggregation);
+        // `long total = sum { ... }` accumulates in the target type, like the `sum` intrinsic (§22.6).
+        TypeSyntax? savedIntrinsicTarget = _intrinsicTarget;
+        _intrinsicTarget = targetTypeHint;
+        try
+        {
+            return TryEmitDirectAggregationExpression(aggregation, out string? emitted)
+                ? emitted!
+                : EmitFallbackAggregationExpression(aggregation);
+        }
+        finally
+        {
+            _intrinsicTarget = savedIntrinsicTarget;
+        }
     }
 
     private static string EmitAggregationTerminal(string name, string sequence, string selector)
@@ -2507,7 +2534,8 @@ internal sealed partial class CSharpEmitter
             return $"foreach (var {itemName} in {EmitEnumerable(source)}) {{ {bodyStatements} }}";
         }
 
-        return $"{{ int {indexName} = 0; foreach (var {itemName} in {EmitEnumerable(source)}) {{ {bodyStatements} {indexName}++; }} }}";
+        // The index advances before the body so that a `continue` in it cannot skip the increment.
+        return $"{{ int {indexName} = -1; foreach (var {itemName} in {EmitEnumerable(source)}) {{ {indexName}++; {bodyStatements} }} }}";
     }
 
     // `new T[n]` for an element type T. The ranks of an array element type follow the length: `new int[n][]`.
@@ -3279,8 +3307,10 @@ internal sealed partial class CSharpEmitter
                         return false;
                     }
 
+                    // Checked in Debug and widened to a `long` target like the `sum` intrinsic (§22.6, §29.2).
+                    resultType = WidenAccumulator(resultType);
                     string sumName = NextTemporary("sum");
-                    string loop = EmitLoopOverSource(aggregation.Source, itemName, $"{prefix}{wherePrefix}{sumName} += {EmitExpression(aggregation.Body)};", indexName);
+                    string loop = EmitLoopOverSource(aggregation.Source, itemName, $"{prefix}{wherePrefix}{AccumulateStatement(sumName, EmitExpression(aggregation.Body), resultType)}", indexName);
                     result = EmitValueBlock($"{EmitType(resultType)} {sumName} = default; {loop} return {sumName};");
                     return true;
                 }

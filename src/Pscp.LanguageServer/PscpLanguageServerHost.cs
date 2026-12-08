@@ -342,7 +342,10 @@ public static class PscpLanguageServerHost
         {
             JsonElement id = default;
             bool hasId = message.TryGetProperty("id", out id);
-            string? method = message.TryGetProperty("method", out JsonElement methodElement) ? methodElement.GetString() : null;
+            // A `method` that is not a string makes the message an invalid request, like a missing one.
+            string? method = message.TryGetProperty("method", out JsonElement methodElement) && methodElement.ValueKind == JsonValueKind.String
+                ? methodElement.GetString()
+                : null;
             JsonElement @params = message.TryGetProperty("params", out JsonElement paramsElement) ? paramsElement : default;
 
             if (string.IsNullOrWhiteSpace(method))
@@ -2182,8 +2185,25 @@ public static class PscpLanguageServerHost
             return count;
         }
 
+        // A request sent without an `id` is a notification, which gets no response (JSON-RPC 2.0 §4.1).
+        private async Task<bool> SkipResponseWithoutIdAsync(JsonElement id)
+        {
+            if (id.ValueKind != JsonValueKind.Undefined)
+            {
+                return false;
+            }
+
+            await _log.WriteLineAsync("Ignored a request without an id: no response is sent to a notification.");
+            return true;
+        }
+
         private async Task SendResultAsync(JsonElement id, JsonNode? result, CancellationToken cancellationToken)
         {
+            if (await SkipResponseWithoutIdAsync(id))
+            {
+                return;
+            }
+
             await WriteLockedAsync(
                 new JsonObject
                 {
@@ -2196,6 +2216,11 @@ public static class PscpLanguageServerHost
 
         private async Task SendErrorAsync(JsonElement id, int code, string message, CancellationToken cancellationToken)
         {
+            if (await SkipResponseWithoutIdAsync(id))
+            {
+                return;
+            }
+
             await WriteLockedAsync(
                 new JsonObject
                 {

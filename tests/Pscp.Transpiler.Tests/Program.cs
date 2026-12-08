@@ -1213,6 +1213,96 @@ internal static class TestRunner
                 """,
                 "",
                 "2\n"),
+            new(
+                "IndexedLoopContinueKeepsIndex",
+                """
+                int[] xs = [10, 20, 30]
+                xs -> i, x {
+                    if x == 10 then continue
+                    += (i, x)
+                }
+                for i, x in xs {
+                    if x == 20 then continue
+                    += (i, x)
+                }
+                """,
+                "",
+                "1 20\n2 30\n0 10\n2 30\n"),
+            new(
+                "ShadowedConstArithmeticIsUnchecked",
+                """
+                let x = 10
+                if true {
+                    let x = 100000
+                    += x * x
+                }
+                += x * x
+                """,
+                "",
+                "1410065408\n100\n"),
+            new(
+                "SortIntoNonArrayDeclaration",
+                """
+                int[] xs = [3, 1, 2]
+                IEnumerable<int> s = xs.sort()
+                += s.count()
+                IReadOnlyList<int> r = xs.sort()
+                += r[0]
+                int[] a = xs.sort()
+                += a
+                += xs
+                """,
+                "",
+                "3\n1\n1 2 3\n3 1 2\n"),
+            new(
+                "TypedTupleDeconstructionKeepsTypes",
+                """
+                mut (long x, string? s) = (1, null)
+                x = 10000000000L
+                += (x, s ?? "none")
+                (int p, int _) = (7, 8)
+                += p
+                void f() {
+                    (long q, int w) = (3, 4)
+                    += q * 1000000000000L + w
+                }
+                f()
+                """,
+                "",
+                "10000000000 none\n7\n3000000000004\n"),
+            new(
+                "SumBlockAliasesAndWidening",
+                """
+                int[] xs = [2000000000, 2000000000]
+                long s1 = sum { for x in xs do x }
+                let x = (sum { for x in xs do (long x) })
+                += s1
+                += x
+                += sum { for i, x in xs do i }
+                """,
+                "",
+                "4000000000\n4000000000\n1\n"),
+            new(
+                "ConditionalAssignmentToComputedReceiverMember",
+                """
+                public class Box {
+                    public mut int _v = 10
+                    public int Val { get => _v; set => _v = value }
+                    public mut int F = 10
+                }
+                Box b = new Box()
+                Box getBox() => b
+                getBox().Val <=< 5
+                += b.Val
+                getBox().Val >=> 7
+                += b.Val
+                getBox().F >=> 30
+                += b.F
+                getBox().F <=< 30
+                += b.F
+                """,
+                "",
+                "10\n7\n10\n30\n"),
         ];
 
         List<string> failures = [];
@@ -1391,6 +1481,7 @@ internal static class TestRunner
         VerifyCodeReviewDiagnostics(failures);
         VerifyIntrinsicCatalogsAgree(failures);
         VerifyConditionalAssignment(failures);
+        VerifyIssueRegressionShapes(failures);
         await VerifyLanguageServerDiagnosticsAndIntrinsicCompletionAsync(failures);
         await VerifyLanguageServerDotNetCompletionAsync(failures);
         await VerifyLanguageServerCollectionCompletionRenameAndFreshDiagnosticsAsync(failures);
@@ -1400,8 +1491,11 @@ internal static class TestRunner
         await VerifyLanguageServerOutlineAndNavigationAsync(failures);
         await VerifyLanguageServerSpaceCallSignatureHelpAsync(failures);
         await VerifyLanguageServerRenameRefusalsAsync(failures);
+        await VerifyLanguageServerMalformedMessagesAsync(failures);
+        await VerifyLanguageServerLocalHidesDotNetTypeAsync(failures);
         await VerifyLanguageServerDestructuringAndV07InferenceAsync(failures);
         await VerifyCliLargeStdinEarlyExitAsync(workspaceRoot, generatedRoot, failures);
+        await VerifyCliTranspilePrintKeepsStdoutCleanAsync(workspaceRoot, generatedRoot, failures);
 
         if (failures.Count > 0)
         {
@@ -1419,6 +1513,59 @@ internal static class TestRunner
         return 0;
     }
 
+
+    // Generated-code shapes for fixes to reported issues whose behavior a run in the test harness cannot show.
+    private static void VerifyIssueRegressionShapes(List<string> failures)
+    {
+        // #12: `sum { for ... }` accumulates through the Debug-checked `__PscpSeq.add`, in both the declaration
+        // and the expression lowering.
+        TranspilationResult sumBlock = PscpTranspiler.Transpile(
+            NormalizeSource(
+                """
+                int[] xs = [2000000000, 2000000000]
+                int total = sum { for x in xs do x }
+                += total
+                += 1 + sum { for x in xs do x }
+                """),
+            new TranspilationOptions("Pscp.Generated", "SumBlockCheckedProgram"));
+        string sumBlockCode = GetUserCodePortion(sumBlock.CSharpCode);
+        if (Reported(sumBlock.Diagnostics).Count > 0
+            || sumBlockCode.Contains("+= ", StringComparison.Ordinal)
+            || Regex.Matches(sumBlockCode, @"__PscpSeq\.add\(").Count < 2)
+        {
+            failures.Add($"IssueRegression #12: expected checked accumulation in sum blocks\n{FormatDiagnostics(sumBlock.Diagnostics)}\nGenerated:\n{sumBlock.CSharpCode}");
+        }
+
+        // #18: PSCP2108 is reported once per binding, not once per name.
+        IReadOnlyList<Diagnostic> shadowed = PscpTranspiler.Check(NormalizeSource(
+            """
+            void f() {
+                let x = 1
+                x = 2
+            }
+            let x = 10
+            x = 20
+            += x
+            """));
+        if (shadowed.Count(diagnostic => diagnostic.EffectiveCode == "PSCP2108") != 2)
+        {
+            failures.Add($"IssueRegression #18: expected PSCP2108 for both bindings named `x`\n{FormatDiagnostics(shadowed)}");
+        }
+
+        // #18: a nested collection type is recognized when fully qualified, and `+=` of a queue into a list of
+        // queues adds one element.
+        IReadOnlyList<Diagnostic> nested = PscpTranspiler.Check(NormalizeSource(
+            """
+            List<Queue<int>> qs = []
+            Queue<int> q = []
+            qs += q
+            += qs.Count
+            """));
+        if (nested.Any(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
+        {
+            failures.Add($"IssueRegression #18: `List<Queue<int>> += Queue<int>` was rejected\n{FormatDiagnostics(nested)}");
+        }
+    }
 
     private static void VerifyBinaryMinMaxLowering(List<string> failures)
     {
@@ -2839,6 +2986,52 @@ internal static class TestRunner
 
     // Guide §10.3: a rename that would collide, or a new name that is not a legal identifier, is refused with
     // a reason rather than silently doing nothing.
+    // #17: a request method sent as a notification (no `id`) gets no response and does not disturb the session;
+    // a non-string `method` is an invalid request.
+    private static async Task VerifyLanguageServerMalformedMessagesAsync(List<string> failures)
+    {
+        await using LspProbeSession session = await LspProbeSession.StartAsync(FindWorkspaceRoot(), NormalizeSource("let xs = [1, 2, 3]\n+= xs"));
+        _ = await session.ReadDiagnosticsAsync();
+
+        string uri = new Uri(Path.Combine(FindWorkspaceRoot(), ".generated-tests", "lsp-probe.pscp")).AbsoluteUri;
+        await session.SendAsync("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\"},\"position\":{\"line\":0,\"character\":4}}}");
+        await session.SendAsync("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\"},\"position\":{\"line\":0,\"character\":4},\"newName\":\"then\"}}");
+        await session.SendAsync("{\"jsonrpc\":\"2.0\",\"id\":900,\"method\":123}");
+        using (JsonDocument invalid = await session.ReadResponseAsync(900))
+        {
+            if (!invalid.RootElement.TryGetProperty("error", out JsonElement error) || error.GetProperty("code").GetInt32() != -32600)
+            {
+                failures.Add($"LanguageServerMalformedMessages: expected -32600 for a non-string method, got {invalid.RootElement.GetRawText()}");
+            }
+        }
+
+        using JsonDocument hover = await session.RequestAsync("textDocument/hover", ",\"position\":{\"line\":0,\"character\":4}");
+        if (!hover.RootElement.TryGetProperty("result", out _))
+        {
+            failures.Add($"LanguageServerMalformedMessages: hover after the malformed messages failed: {hover.RootElement.GetRawText()}");
+        }
+    }
+
+    // #16: a local named like a .NET type (`Math`) is the local for hover, and a member name after `.` is not
+    // looked up as a top-level type.
+    private static async Task VerifyLanguageServerLocalHidesDotNetTypeAsync(List<string> failures)
+    {
+        await using LspProbeSession session = await LspProbeSession.StartAsync(FindWorkspaceRoot(), NormalizeSource("let Math = 42\n+= Math"));
+        _ = await session.ReadDiagnosticsAsync();
+        using JsonDocument hover = await session.RequestAsync("textDocument/hover", ",\"position\":{\"line\":1,\"character\":4}");
+        string text = hover.RootElement.GetRawText();
+        if (text.Contains("System.Math", StringComparison.Ordinal) || !text.Contains("Math", StringComparison.Ordinal))
+        {
+            failures.Add($"LanguageServerLocalHidesDotNetType: hover on the local `Math` showed {text}");
+        }
+
+        int edits = await session.RequestRenameEditCountAsync(1, 4, "m");
+        if (edits != 2)
+        {
+            failures.Add($"LanguageServerLocalHidesDotNetType: renaming the local `Math` edited {edits} places, expected 2.");
+        }
+    }
+
     private static async Task VerifyLanguageServerRenameRefusalsAsync(List<string> failures)
     {
         const string source = """
@@ -3334,6 +3527,34 @@ internal static class TestRunner
         if (run.ExitCode != 0 || NormalizeOutput(run.StdOut).Trim() != "42")
         {
             failures.Add($"CliLargeStdinEarlyExit: expected exit code 0 and output '42', got exit {run.ExitCode}\nSTDOUT:\n{run.StdOut}\nSTDERR:\n{run.StdErr}");
+        }
+    }
+
+    // #21: `pscp transpile --print` keeps standard output for the generated C#; warnings go to standard error.
+    private static async Task VerifyCliTranspilePrintKeepsStdoutCleanAsync(string workspaceRoot, string generatedRoot, List<string> failures)
+    {
+        string cliDll = Path.Combine(workspaceRoot, "src", "Pscp.Cli", "bin", "Debug", "net10.0", "pscp.dll");
+        string testDir = Path.Combine(generatedRoot, "CliTranspilePrintTest");
+        if (Directory.Exists(testDir))
+        {
+            Directory.Delete(testDir, recursive: true);
+        }
+
+        Directory.CreateDirectory(testDir);
+        string sourcePath = Path.Combine(testDir, "main.pscp");
+        await File.WriteAllTextAsync(sourcePath, "let x = 100\nx = 200\n+= x\n", Encoding.UTF8);
+
+        ProcessResult transpile = await RunDotnetAsync(
+            $"\"{cliDll}\" transpile \"{sourcePath}\" --print",
+            testDir,
+            string.Empty);
+
+        if (transpile.ExitCode != 0
+            || !transpile.StdOut.TrimStart().StartsWith("using System;", StringComparison.Ordinal)
+            || transpile.StdOut.Contains("PSCP2108", StringComparison.Ordinal)
+            || !transpile.StdErr.Contains("warning PSCP2108", StringComparison.Ordinal))
+        {
+            failures.Add($"CliTranspilePrint: expected C# alone on stdout and the warning on stderr, got exit {transpile.ExitCode}\nSTDOUT:\n{transpile.StdOut}\nSTDERR:\n{transpile.StdErr}");
         }
     }
 
@@ -4145,7 +4366,7 @@ internal static class TestRunner
             _process.Dispose();
         }
 
-        private async Task SendAsync(string json)
+        public async Task SendAsync(string json)
         {
             byte[] body = Encoding.UTF8.GetBytes(json);
             byte[] header = Encoding.ASCII.GetBytes($"Content-Length: {body.Length}\r\n\r\n");
