@@ -684,6 +684,12 @@ internal sealed class Scope
     // The type whose body this scope is, so a declaration inside it is reported as a member (guide §10.4).
     public string? TypeName { get; set; }
 
+    // The body of a function: top-level variables are visible in it regardless of order (spec §7.3).
+    public bool IsFunctionBody { get; set; }
+
+    public IEnumerable<PscpServerSymbol> SymbolsNamed(string name)
+        => _symbols.TryGetValue(name, out List<PscpServerSymbol>? list) ? list : [];
+
     public void Add(PscpServerSymbol symbol)
     {
         if (!_symbols.TryGetValue(symbol.Name, out List<PscpServerSymbol>? list))
@@ -751,8 +757,32 @@ internal sealed class AnalyzerState
 
     public Dictionary<string, PscpSignatureEntry> Signatures { get; }
 
+    private readonly List<Scope> _scopes = [];
+
     public Scope CreateScope(Scope? parent, int startOffset, int endOffset)
-        => new(parent, startOffset, endOffset);
+    {
+        Scope scope = new(parent, startOffset, endOffset);
+        _scopes.Add(scope);
+        return scope;
+    }
+
+    // The innermost scope of the token walk that contains `offset`.
+    public Scope? InnermostScopeAt(int offset)
+    {
+        Scope? best = null;
+        foreach (Scope scope in _scopes)
+        {
+            if (scope.StartOffset <= offset && offset <= scope.EndOffset
+                && (best is null || scope.EndOffset - scope.StartOffset <= best.EndOffset - best.StartOffset))
+            {
+                best = scope;
+            }
+        }
+
+        return best;
+    }
+
+    public IReadOnlyList<PscpServerSymbol> AllSymbols => _symbols;
 
     public void AddDiagnostic(string code, string message, TextSpan span, ServerDiagnosticSeverity severity, string? relatedSymbolId = null, TextSpan? relatedSpan = null)
         => _diagnostics.Add(new PscpServerDiagnostic(code, message, span, severity, relatedSymbolId, relatedSpan));
@@ -872,6 +902,30 @@ internal sealed class AnalyzerState
         }
     }
 
+    // Moves the reference at `tokenIndex` to `symbol`, replacing what the token walk had bound there.
+    public void RebindReference(PscpServerSymbol symbol, int tokenIndex, bool isDeclaration)
+    {
+        Token token = Tokens[tokenIndex];
+        int existing = _references.FindIndex(reference => reference.Span == token.Span);
+        bool isWrite = false;
+        if (existing >= 0)
+        {
+            isWrite = _references[existing].IsWrite;
+            _references.RemoveAt(existing);
+        }
+
+        _references.Add(new PscpServerReference(symbol.Id, token.Span, isDeclaration, isWrite));
+        _tokenToSymbolId[tokenIndex] = symbol.Id;
+        if (!string.IsNullOrWhiteSpace(symbol.Documentation))
+        {
+            _hoverByTokenIndex[tokenIndex] = new PscpHoverEntry(symbol.Documentation!);
+        }
+        else
+        {
+            _hoverByTokenIndex.Remove(tokenIndex);
+        }
+    }
+
     public bool TryGetSymbolAt(int tokenIndex, out PscpServerSymbol? symbol)
     {
         if (_tokenToSymbolId.TryGetValue(tokenIndex, out string? id))
@@ -937,6 +991,13 @@ internal sealed class AnalyzerState
 
     public void MarkToken(int tokenIndex, string tokenType, params string[] modifiers)
         => MarkToken(tokenIndex, tokenType, (IEnumerable<string>)modifiers);
+
+    // Replaces the classification of a token whose meaning a later pass corrected.
+    public void ReplaceTokenClassification(int tokenIndex, string tokenType, IEnumerable<string> modifiers)
+    {
+        _tokenClassifications.Remove(tokenIndex);
+        MarkToken(tokenIndex, tokenType, modifiers);
+    }
 
     public void MarkToken(int tokenIndex, string tokenType, IEnumerable<string>? modifiers)
     {

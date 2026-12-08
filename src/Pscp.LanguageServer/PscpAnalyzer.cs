@@ -23,6 +23,7 @@ internal sealed partial class PscpAnalyzer
         Scope globalScope = state.CreateScope(null, 0, snapshot.Text.Length);
         InitializeIntrinsics(state, globalScope);
         AnalyzeStatements(state, globalScope, 0, frontEnd.Tokens.Count - 1, null, topLevel: true, loopDepth: 0);
+        ApplyFrontEndBindings(state);
         ResolveForwardReferences(state);
         AddDefaultTokenClassifications(state);
         AddRewriteHovers(state);
@@ -32,9 +33,10 @@ internal sealed partial class PscpAnalyzer
         return result;
     }
 
-    // Guide §10.1: a name used before its declaration (a top-level variable, a local function) resolves once
-    // every scope is complete. Position no longer restricts the lookup, because the spec's visibility rules
-    // do not depend on order for these.
+    // Guide §10.1: a name used before its declaration resolves once every scope is complete. This is the
+    // fallback for code the front end could not analyze; its bindings were applied first. Only the declarations
+    // the spec makes visible before their position qualify: a function anywhere in its block (§10.2), and a
+    // top-level variable from inside a function body (§7.3). A later local of the same block does not.
     private static void ResolveForwardReferences(AnalyzerState state)
     {
         foreach ((int tokenIndex, Scope scope) in state.PendingResolutions)
@@ -44,21 +46,45 @@ internal sealed partial class PscpAnalyzer
                 continue;
             }
 
-            if (!state.TryResolve(scope, state.Tokens[tokenIndex].Text, int.MaxValue, out PscpServerSymbol? symbol) || symbol is null)
+            if (!TryResolveForward(scope, state.Tokens[tokenIndex].Text, out PscpServerSymbol? symbol) || symbol is null)
             {
                 continue;
             }
 
             state.AddReference(symbol, tokenIndex, isDeclaration: false, isWrite: false);
-            state.MarkToken(tokenIndex, symbol.Kind switch
-            {
-                PscpServerSymbolKind.Function => "function",
-                PscpServerSymbolKind.Type => "type",
-                PscpServerSymbolKind.Parameter => "parameter",
-                PscpServerSymbolKind.Property => "property",
-                _ => "variable",
-            });
+            state.MarkToken(tokenIndex, ClassificationOf(symbol));
         }
+    }
+
+    private static bool TryResolveForward(Scope scope, string name, out PscpServerSymbol? symbol)
+    {
+        bool insideFunction = false;
+        for (Scope? current = scope; current is not null; current = current.Parent)
+        {
+            insideFunction |= current.IsFunctionBody;
+            bool programScope = current.Parent is null;
+            symbol = current.SymbolsNamed(name)
+                .Where(candidate => !candidate.IsIntrinsic
+                    && (candidate.Kind == PscpServerSymbolKind.Function
+                        || candidate.Kind == PscpServerSymbolKind.Type
+                        || (programScope && insideFunction)))
+                .OrderBy(candidate => candidate.DeclarationSpan.Start)
+                .FirstOrDefault();
+            if (symbol is not null)
+            {
+                return true;
+            }
+
+            // A name declared later in this scope hides the outer one for the whole scope (spec §5.1), even
+            // where it cannot be read yet.
+            if (current.SymbolsNamed(name).Any(candidate => !candidate.IsIntrinsic))
+            {
+                return false;
+            }
+        }
+
+        symbol = null;
+        return false;
     }
 
     // A rewrite is used as a value when it sits inside brackets or after a keyword that wants one, rather
@@ -726,6 +752,7 @@ internal sealed partial class PscpAnalyzer
         int scopeStart = openBraceIndex >= 0 ? state.Tokens[openBraceIndex].Position : state.Tokens[fatArrowIndex].Position;
         int scopeEndOffset = EndOf(state.Tokens[bodyEndTokenIndex]);
         Scope functionScope = state.CreateScope(scope, scopeStart, scopeEndOffset);
+        functionScope.IsFunctionBody = true;
         FunctionContext functionContext = new(functionSymbol, isRecursive, returnType);
 
         foreach (ParameterInfo parameter in parameters)
@@ -1027,6 +1054,11 @@ internal sealed partial class PscpAnalyzer
     private int AnalyzeForStatement(AnalyzerState state, Scope scope, int index, int endExclusive, FunctionContext? functionContext, int loopDepth)
     {
         state.MarkToken(index, "keyword");
+        if (TryAnalyzeCStyleFor(state, scope, index, endExclusive, functionContext, loopDepth, out int cStyleEnd))
+        {
+            return cStyleEnd;
+        }
+
         int cursor = index + 1;
         if (!TryReadIterationBindings(state, ref cursor, endExclusive, out List<BindingTargetInfo> indexBindings, out List<BindingTargetInfo> itemBindings, out bool itemIsTuple))
         {
@@ -1080,6 +1112,138 @@ internal sealed partial class PscpAnalyzer
         }
 
         return FindStatementEnd(state.Tokens, index, endExclusive);
+    }
+
+    // Spec §12.4: `for (init; cond; step) body` is C#. The variable the header declares is in scope in the
+    // header and the body, so rename, references and hover reach it like any other local.
+    private bool TryAnalyzeCStyleFor(AnalyzerState state, Scope scope, int forIndex, int endExclusive, FunctionContext? functionContext, int loopDepth, out int statementEnd)
+    {
+        statementEnd = -1;
+        IReadOnlyList<Token> tokens = state.Tokens;
+        int open = forIndex + 1;
+        if (open >= endExclusive || tokens[open].Kind != TokenKind.OpenParen)
+        {
+            return false;
+        }
+
+        int close = FindMatching(tokens, open, TokenKind.OpenParen, TokenKind.CloseParen, endExclusive);
+        if (close < 0)
+        {
+            return false;
+        }
+
+        // `<` in the condition is a comparison here, so only brackets nest.
+        List<int> separators = [];
+        int depth = 0;
+        for (int i = open + 1; i < close; i++)
+        {
+            switch (tokens[i].Kind)
+            {
+                case TokenKind.OpenParen or TokenKind.OpenBracket or TokenKind.OpenBrace:
+                    depth++;
+                    break;
+                case TokenKind.CloseParen or TokenKind.CloseBracket or TokenKind.CloseBrace:
+                    depth = Math.Max(0, depth - 1);
+                    break;
+                case TokenKind.Semicolon when depth == 0:
+                    separators.Add(i);
+                    break;
+            }
+        }
+
+        if (separators.Count != 2)
+        {
+            return false;
+        }
+
+        // The body: a block, or one statement after the header (optionally after `do`).
+        int bodyStart = SkipNewLinesAndDo(tokens, close + 1, endExclusive);
+        int bodyEnd;
+        int scopeEnd;
+        if (bodyStart < endExclusive && tokens[bodyStart].Kind == TokenKind.OpenBrace)
+        {
+            int closeBrace = FindMatching(tokens, bodyStart, TokenKind.OpenBrace, TokenKind.CloseBrace, endExclusive);
+            bodyEnd = closeBrace < 0 ? endExclusive : closeBrace + 1;
+            scopeEnd = closeBrace < 0 ? scope.EndOffset : EndOf(tokens[closeBrace]);
+        }
+        else
+        {
+            bodyEnd = FindStatementEnd(tokens, bodyStart, endExclusive);
+            scopeEnd = bodyEnd > bodyStart ? EndOf(tokens[bodyEnd - 1]) : EndOf(tokens[close]);
+        }
+
+        Scope forScope = state.CreateScope(scope, tokens[open].Position, scopeEnd);
+        int initEnd = separators[0];
+        int equal = FindTopLevelToken(tokens, open + 1, initEnd, TokenKind.Equal);
+        int nameIndex = equal - 1;
+        bool declares = equal > open + 2
+            && IsIdentifier(tokens, nameIndex)
+            && tokens[nameIndex - 1].Kind is TokenKind.Identifier or TokenKind.GreaterThan or TokenKind.CloseBracket or TokenKind.Question or TokenKind.Var or TokenKind.Let or TokenKind.Mut;
+        if (declares)
+        {
+            int typeStart = open + 1;
+            if (tokens[typeStart].Kind is TokenKind.Var or TokenKind.Let or TokenKind.Mut)
+            {
+                state.MarkToken(typeStart, "keyword");
+                typeStart++;
+            }
+
+            for (int i = typeStart; i < nameIndex; i++)
+            {
+                if (tokens[i].Kind == TokenKind.Identifier)
+                {
+                    state.MarkToken(i, "type");
+                }
+            }
+
+            AnalyzeExpression(state, scope, equal + 1, initEnd, functionContext, loopDepth);
+            string? declaredType = typeStart < nameIndex && tokens[typeStart].Kind != TokenKind.Var
+                ? snapshotText(state, typeStart, nameIndex).Trim()
+                : InferExpressionType(state, scope, equal + 1, initEnd);
+            string name = tokens[nameIndex].Text;
+            state.MarkToken(nameIndex, "variable", "declaration", "mutable");
+            PscpServerSymbol symbol = state.AddSymbol(
+                forScope,
+                name,
+                PscpServerSymbolKind.LoopVariable,
+                tokens[nameIndex].Span,
+                tokens[nameIndex].Span,
+                new ScopeSpan(tokens[nameIndex].Position, scopeEnd),
+                declaredType,
+                isMutable: true,
+                isIntrinsic: false,
+                containerSymbolId: null,
+                documentation: $"```pscp\n{name}: {declaredType ?? "var"}\n```\n\nC-style `for` variable: in scope in the header and the body.");
+            state.AddReference(symbol, nameIndex, isDeclaration: true, isWrite: true);
+        }
+        else
+        {
+            AnalyzeExpression(state, forScope, open + 1, initEnd, functionContext, loopDepth);
+        }
+
+        AnalyzeExpression(state, forScope, separators[0] + 1, separators[1], functionContext, loopDepth);
+        AnalyzeExpression(state, forScope, separators[1] + 1, close, functionContext, loopDepth);
+        if (bodyStart < endExclusive && tokens[bodyStart].Kind == TokenKind.OpenBrace)
+        {
+            AnalyzeStatements(state, forScope, bodyStart + 1, bodyEnd - 1 > bodyStart ? bodyEnd - 1 : endExclusive, functionContext, topLevel: false, loopDepth + 1);
+        }
+        else if (bodyStart < bodyEnd)
+        {
+            AnalyzeGeneralStatement(state, forScope, bodyStart, bodyEnd, functionContext, loopDepth + 1);
+        }
+
+        statementEnd = bodyEnd;
+        return true;
+    }
+
+    private static int SkipNewLinesAndDo(IReadOnlyList<Token> tokens, int index, int endExclusive)
+    {
+        while (index < endExclusive && tokens[index].Kind is TokenKind.NewLine or TokenKind.Do)
+        {
+            index++;
+        }
+
+        return index;
     }
 
     private static void FindForHeaderBodyDelimiters(IReadOnlyList<Token> tokens, int cursor, int endExclusive, out int doIndex, out int openBraceIndex)

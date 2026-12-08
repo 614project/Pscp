@@ -11,6 +11,14 @@ public sealed record PscpFrontEndResult(
 
     internal SemanticAnalysisResult? Semantic { get; init; }
 
+    // Name bindings of the semantic pass. Unlike `Semantic`, they are kept when the file has syntax errors, since
+    // the editor still wants rename and references for the parts that parsed.
+    public PscpNameBindings Bindings { get; init; } = PscpNameBindings.Empty;
+
+    private Dictionary<TextSpan, string>? _typeDisplays;
+
+    // The static type the semantic analyzer gave the expression at exactly `span`, or null. The index is built on
+    // first use, so the editor can ask for every expression it infers without scanning the tree each time.
     public string? GetExpressionTypeDisplay(TextSpan span)
     {
         if (Semantic is null)
@@ -18,20 +26,38 @@ public sealed record PscpFrontEndResult(
             return null;
         }
 
-        string? display = null;
-        foreach (Expression expression in Spans.FindExpressions(span))
+        _typeDisplays ??= BuildTypeDisplays();
+        return _typeDisplays.TryGetValue(span, out string? display) ? display : null;
+    }
+
+    private Dictionary<TextSpan, string> BuildTypeDisplays()
+    {
+        Dictionary<TextSpan, string> displays = [];
+        foreach ((Expression expression, TextSpan span) in Spans.AllExpressions())
         {
-            TypeSyntax? type = Semantic.GetExpressionType(expression);
-            if (type is not null && type is not NamedTypeSyntax { Name: "void" or "object" or "Delegate" })
+            TypeSyntax? type = Semantic!.GetExpressionType(expression);
+            if (type is not null && !ContainsUnknown(type))
             {
-                display = FormatTypeDisplay(type);
+                displays[span] = FormatTypeDisplay(type);
             }
         }
 
-        return display;
+        return displays;
     }
 
-    private static string FormatTypeDisplay(TypeSyntax type)
+    // `object`, `void` and an unknown delegate say nothing; a type that only has them inside is not shown either.
+    private static bool ContainsUnknown(TypeSyntax type) => type switch
+    {
+        NamedTypeSyntax { Name: "void" or "object" or "Delegate" } => true,
+        NamedTypeSyntax named => named.TypeArguments.Any(ContainsUnknown),
+        TupleTypeSyntax tuple => tuple.Elements.Any(ContainsUnknown),
+        ArrayTypeSyntax array => ContainsUnknown(array.ElementType),
+        NullableTypeSyntax nullable => ContainsUnknown(nullable.InnerType),
+        SizedArrayTypeSyntax sized => ContainsUnknown(sized.ElementType),
+        _ => true,
+    };
+
+    internal static string FormatTypeDisplay(TypeSyntax type)
         => type switch
         {
             NamedTypeSyntax { TypeArguments.Count: 0 } named => named.Name,
@@ -72,7 +98,11 @@ public static class PscpTranspiler
     public static PscpFrontEndResult Analyze(string source)
     {
         FrontEnd frontEnd = RunFrontEnd(source);
-        return new PscpFrontEndResult(frontEnd.Tokens, frontEnd.Program, frontEnd.Spans, frontEnd.Diagnostics) { Semantic = frontEnd.Semantic };
+        return new PscpFrontEndResult(frontEnd.Tokens, frontEnd.Program, frontEnd.Spans, frontEnd.Diagnostics)
+        {
+            Semantic = frontEnd.Semantic,
+            Bindings = frontEnd.Bindings,
+        };
     }
 
     // C# for an analyzed source without analyzing it again (the language server's generated C# preview), or null
@@ -87,7 +117,10 @@ public static class PscpTranspiler
         PscpProgram Program,
         SyntaxSpans Spans,
         SemanticAnalysisResult? Semantic,
-        IReadOnlyList<Diagnostic> Diagnostics);
+        IReadOnlyList<Diagnostic> Diagnostics)
+    {
+        public PscpNameBindings Bindings { get; init; } = PscpNameBindings.Empty;
+    }
 
     private static FrontEnd RunFrontEnd(string source)
     {
@@ -106,12 +139,14 @@ public static class PscpTranspiler
         // Guide §6.4: a syntax error does not hide the semantic diagnostics of the rest of the file. Semantic
         // diagnostics on the lines of a syntax error are dropped, since they are usually its consequences.
         SemanticAnalysisResult? semantic = null;
+        PscpNameBindings bindings = PscpNameBindings.Empty;
         Diagnostic[] syntaxErrors = diagnostics.Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error).ToArray();
         try
         {
             BindingResult binding = PscpBinder.Bind(program, parser.Spans);
             program = binding.Program;
             SemanticAnalysisResult analysis = PscpSemanticAnalyzer.Analyze(program, parser.Spans, binding.ConstantsUsedByTypes);
+            bindings = analysis.Bindings;
             IEnumerable<Diagnostic> semanticDiagnostics = binding.Diagnostics.Concat(analysis.Diagnostics);
             if (syntaxErrors.Length > 0)
             {
@@ -132,7 +167,7 @@ public static class PscpTranspiler
         }
 
         diagnostics.Sort((left, right) => left.Span.Start.CompareTo(right.Span.Start));
-        return new FrontEnd(tokens, program, parser.Spans, semantic, Deduplicate(diagnostics));
+        return new FrontEnd(tokens, program, parser.Spans, semantic, Deduplicate(diagnostics)) { Bindings = bindings };
     }
 
     private static int[] GetLineStarts(string source)
