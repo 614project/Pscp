@@ -25,6 +25,13 @@ internal sealed class SemanticAnalysisResult
     // Such bindings must not be lowered to C# `const`.
     public IReadOnlySet<string> ReassignedImmutableNames { get; }
 
+    // Declarations of immutable locals that are nevertheless modified; like ReassignedImmutableNames, but for one
+    // declaration, so an unrelated binding of the same name can still become `const`.
+    public IReadOnlySet<NameTarget> ReassignedImmutableTargets { get; init; } = new HashSet<NameTarget>(ReferenceEqualityComparer.Instance);
+
+    public bool IsReassignedImmutable(NameTarget target)
+        => ReassignedImmutableTargets.Contains(target) || ReassignedImmutableNames.Contains(target.Name);
+
     // Names of any bindings (mutable or not) that are assigned, incremented, or passed by ref/out after their
     // declaration. Values read through such names cannot be assumed loop-invariant.
     public IReadOnlySet<string> MutatedNames { get; }
@@ -98,6 +105,7 @@ internal static class PscpSemanticAnalyzer
             LocalRenames = analyzer.LocalRenames,
             ActionLambdas = analyzer.ActionLambdas,
             ReferenceRenames = analyzer.ReferenceRenames,
+            ReassignedImmutableTargets = analyzer.ReassignedImmutableTargets,
         };
     }
 
@@ -132,6 +140,12 @@ internal static class PscpSemanticAnalyzer
     {
         // The name the generated C# uses when the declaration was renamed (spec §5.1).
         public string? EmittedName { get; init; }
+
+        // The binding that declared a local, so facts about it (reassigned, say) belong to that one declaration.
+        public NameTarget? DeclarationTarget { get; init; }
+
+        // The parameter count of a function, for diagnostics about partial space-separated application.
+        public int? Arity { get; init; }
     }
 
     private sealed class TypeInfo
@@ -230,6 +244,8 @@ internal static class PscpSemanticAnalyzer
         public HashSet<string> ReassignedImmutableNames { get; } = new(StringComparer.Ordinal);
 
         public HashSet<string> MutatedNames { get; } = new(StringComparer.Ordinal);
+
+        public HashSet<NameTarget> ReassignedImmutableTargets { get; } = new(ReferenceEqualityComparer.Instance);
 
         // Bindings already reported as PSCP2108; a `Symbol` carries its declaration span, so equal names in
         // different scopes are different keys.
@@ -384,8 +400,7 @@ internal static class PscpSemanticAnalyzer
             foreach ((string name, TypeInfo info) in _types) _global.DeclareType(name, info);
             foreach (FunctionDeclaration function in program.Functions)
             {
-                _global.DeclareValue(function.Name, new Symbol(SymbolKind.Function, Normalize(function.ReturnType), false));
-                _functionArity[function.Name] = function.Parameters.Count;
+                _global.DeclareValue(function.Name, new Symbol(SymbolKind.Function, Normalize(function.ReturnType), false) { Arity = function.Parameters.Count });
             }
 
             foreach (DeclarationStatement declaration in program.GlobalStatements.OfType<DeclarationStatement>())
@@ -792,8 +807,7 @@ internal static class PscpSemanticAnalyzer
             {
                 if (statement is LocalFunctionStatement localFunction)
                 {
-                    scope.DeclareValue(localFunction.Function.Name, new Symbol(SymbolKind.Function, Normalize(localFunction.Function.ReturnType), false));
-                    _functionArity[localFunction.Function.Name] = localFunction.Function.Parameters.Count;
+                    scope.DeclareValue(localFunction.Function.Name, new Symbol(SymbolKind.Function, Normalize(localFunction.Function.ReturnType), false) { Arity = localFunction.Function.Parameters.Count });
                 }
             }
 
@@ -1188,13 +1202,22 @@ internal static class PscpSemanticAnalyzer
                     break;
                 case MemberAccessExpression member:
                 {
-                    TypeSyntax? receiverType = AnalyzeExpression(member.Receiver, scope);
+                    // `AnalyzeAssignmentExpression` may have analyzed the target already to learn its type
+                    // (InferAssignmentTargetType); its results are reused rather than analyzed a second time.
+                    bool analyzed = ExpressionTypes.ContainsKey(member);
+                    TypeSyntax? receiverType = analyzed && ExpressionTypes.ContainsKey(member.Receiver)
+                        ? GetType(member.Receiver)
+                        : AnalyzeExpression(member.Receiver, scope);
                     if (receiverType is NullableTypeSyntax nullable && IsValueTypeLike(nullable.InnerType))
                     {
                         Error(DiagnosticCodes.SurfaceTypeError, "Assigning through a member of a nullable value type is not supported directly. Store it in a non-nullable temporary first.", _spans.Get(member));
                     }
 
-                    ExpressionTypes[member] = AnalyzeMember(member, scope);
+                    if (!analyzed)
+                    {
+                        ExpressionTypes[member] = AnalyzeMember(member, scope);
+                    }
+
                     if (!allowImmutableBindingTarget)
                     {
                         NoteFieldMutation(UnwrapNullable(receiverType), member.MemberName, _spans.GetName(member), member.Receiver is IdentifierExpression { Name: "this" });
@@ -1203,10 +1226,18 @@ internal static class PscpSemanticAnalyzer
                     break;
                 }
                 case IndexExpression index:
-                    ExpressionTypes[index] = AnalyzeIndex(index, scope);
+                    if (!ExpressionTypes.ContainsKey(index))
+                    {
+                        ExpressionTypes[index] = AnalyzeIndex(index, scope);
+                    }
+
                     break;
                 case TupleProjectionExpression projection:
-                    ExpressionTypes[projection] = AnalyzeTupleProjection(projection, scope);
+                    if (!ExpressionTypes.ContainsKey(projection))
+                    {
+                        ExpressionTypes[projection] = AnalyzeTupleProjection(projection, scope);
+                    }
+
                     break;
                 default:
                     AnalyzeExpression(expression, scope);
@@ -1470,16 +1501,46 @@ internal static class PscpSemanticAnalyzer
         // Spec §12.7: `a >=> b` and `a <=< b` compare in the default order (§25.1), so the type needs one.
         private void CheckConditionalAssignment(AssignmentExpression assignment, TypeSyntax? targetType)
         {
-            if (targetType is NamedTypeSyntax { TypeArguments.Count: 0 } orderedType
-                && TryResolveType(orderedType.Name, out TypeInfo? typeInfo)
-                && typeInfo is not null
-                && !typeInfo.HasOrdering)
+            if (FindTypeWithoutDefaultOrder(targetType) is TypeSyntax unordered)
             {
                 string op = assignment.Operator == AssignmentOperator.MinAssign ? ">=>" : "<=<";
                 Error(
                     DiagnosticCodes.NoDefaultOrder,
-                    $"`{typeInfo.Name}` has no default order, so `{op}` cannot compare it. Define `operator<=>` in the type.",
+                    $"`{DisplayType(unordered)}` has no default order, so `{op}` cannot compare it. Use a type with a default order (spec §25.1), or define `operator<=>` in the type.",
                     _spans.Get(assignment));
+            }
+        }
+
+        // Spec §25.1: numbers, `char`, `string`, `bool`, enums, `IComparable<T>` types and tuples of those have a
+        // default order. Returns the part of `type` that has none (a tuple element, say), or null when it has one
+        // or the type is not known well enough to tell.
+        private TypeSyntax? FindTypeWithoutDefaultOrder(TypeSyntax? type)
+        {
+            switch (UnwrapNullable(Normalize(type) ?? type))
+            {
+                case TupleTypeSyntax tuple:
+                    foreach (TypeSyntax element in tuple.Elements)
+                    {
+                        if (FindTypeWithoutDefaultOrder(element) is TypeSyntax unordered)
+                        {
+                            return unordered;
+                        }
+                    }
+
+                    return null;
+                case ArrayTypeSyntax or SizedArrayTypeSyntax:
+                    return type;
+                case NamedTypeSyntax { TypeArguments.Count: > 0 } generic:
+                    // Generic collections (`List<int>`, `HashSet<T>`, `Dictionary<K, V>`, ...) do not implement
+                    // IComparable<T>. Other generic types are not judged here.
+                    return IsSequenceCollectionName(generic.Name) || StripGenericNamespace(generic.Name) is "Dictionary" or "SortedDictionary" or "PriorityQueue"
+                        ? type
+                        : null;
+                case NamedTypeSyntax named
+                    when TryResolveType(named.Name, out TypeInfo? typeInfo) && typeInfo is not null && !typeInfo.HasOrdering:
+                    return type;
+                default:
+                    return null;
             }
         }
 
@@ -1571,9 +1632,19 @@ internal static class PscpSemanticAnalyzer
                 return;
             }
 
-            // The name set feeds the emitter's conservative `const` check; the warning is once per binding, so a
-            // modified `x` in one function does not hide the warning for an unrelated `x` elsewhere.
-            ReassignedImmutableNames.Add(name);
+            // The emitter's `const` check asks about one declaration. A binding whose declaration is not known
+            // (a top-level name seen before its statement is analyzed) is recorded by name, which is conservative.
+            if (symbol.DeclarationTarget is NameTarget declarationTarget)
+            {
+                ReassignedImmutableTargets.Add(declarationTarget);
+            }
+            else
+            {
+                ReassignedImmutableNames.Add(name);
+            }
+
+            // The warning is once per binding, so a modified `x` in one function does not hide the warning for an
+            // unrelated `x` elsewhere.
             if (_warnedImmutableBindings.Add(symbol))
             {
                 // Guide §6.3: the range is the modification; the declaration is related information.
@@ -1676,8 +1747,7 @@ internal static class PscpSemanticAnalyzer
 
             if (binary.Left is CallExpression { IsSpaceSeparated: true, Callee: IdentifierExpression callee } application
                 && scope.TryResolveValue(callee.Name, out Symbol? symbol)
-                && symbol is { Kind: SymbolKind.Function }
-                && _functionArity.TryGetValue(callee.Name, out int arity)
+                && symbol is { Kind: SymbolKind.Function, Arity: int arity }
                 && application.Arguments.Count < arity)
             {
                 string rightText = binary.Right is LiteralExpression literal ? literal.RawText : "x";
@@ -1688,7 +1758,6 @@ internal static class PscpSemanticAnalyzer
             }
         }
 
-        private readonly Dictionary<string, int> _functionArity = new(StringComparer.Ordinal);
 
         private static bool IsIntrinsicMemberName(string name) => false;
 
@@ -3488,7 +3557,7 @@ internal static class PscpSemanticAnalyzer
                 case NameTarget nameTarget:
                 {
                     string? emittedName = isLocalDeclaration ? CheckLocalDeclaration(nameTarget, scope) : null;
-                    scope.DeclareValue(nameTarget.Name, new Symbol(SymbolKind.Local, type, isMutable, DeclarationSpan: _spans.TryGet(nameTarget, out TextSpan declared) ? declared : null) { EmittedName = emittedName });
+                    scope.DeclareValue(nameTarget.Name, new Symbol(SymbolKind.Local, type, isMutable, DeclarationSpan: _spans.TryGet(nameTarget, out TextSpan declared) ? declared : null) { EmittedName = emittedName, DeclarationTarget = nameTarget });
                     scope.DeclaredLocals.Add(nameTarget.Name);
                     break;
                 }
@@ -3924,9 +3993,13 @@ internal static class PscpSemanticAnalyzer
         // (`System.Collections.Generic.List`).
         private static bool IsSequenceCollectionName(string name)
         {
+            return StripGenericNamespace(name) is "List" or "LinkedList" or "IEnumerable" or "HashSet" or "SortedSet" or "Queue" or "Stack";
+        }
+
+        private static string StripGenericNamespace(string name)
+        {
             const string GenericNamespace = "System.Collections.Generic.";
-            string shortName = name.StartsWith(GenericNamespace, StringComparison.Ordinal) ? name[GenericNamespace.Length..] : name;
-            return shortName is "List" or "LinkedList" or "IEnumerable" or "HashSet" or "SortedSet" or "Queue" or "Stack";
+            return name.StartsWith(GenericNamespace, StringComparison.Ordinal) ? name[GenericNamespace.Length..] : name;
         }
     }
 }
