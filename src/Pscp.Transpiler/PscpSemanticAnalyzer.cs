@@ -75,6 +75,9 @@ internal sealed class SemanticAnalysisResult
     // Fields declared immutable that are nevertheless assigned outside a constructor (`Type.field`).
     public IReadOnlySet<string> MutatedImmutableFields { get; init; } = new HashSet<string>(StringComparer.Ordinal);
 
+    // Every user declaration and every identifier resolved to one, by span, for the language server (guide §2).
+    public PscpNameBindings Bindings { get; init; } = PscpNameBindings.Empty;
+
     // Spec §10.5: in tail position every expression statement returns its value except a plain assignment,
     // compound assignment or increment. Known data-structure rewrites are calls: `set += x` (HashSet, SortedSet,
     // Dictionary) and `--q` (Stack, Queue, PriorityQueue) return their value.
@@ -105,6 +108,7 @@ internal static class PscpSemanticAnalyzer
             LocalRenames = analyzer.LocalRenames,
             ActionLambdas = analyzer.ActionLambdas,
             ReferenceRenames = analyzer.ReferenceRenames,
+            Bindings = analyzer.Bindings,
             ReassignedImmutableTargets = analyzer.ReassignedImmutableTargets,
         };
     }
@@ -305,8 +309,33 @@ internal static class PscpSemanticAnalyzer
             }
         }
 
+        public PscpNameBindings Bindings { get; } = new();
+
+        // Declares a value and records it for the editor when its name has a location.
+        private void DeclareUserValue(Scope scope, string name, Symbol symbol, PscpDeclarationKind kind)
+        {
+            scope.DeclareValue(name, symbol);
+            if (symbol.DeclarationSpan is TextSpan span && span.Length > 0)
+            {
+                Bindings.AddDeclaration(new PscpDeclaration(
+                    DisplayName(name),
+                    span,
+                    kind,
+                    symbol.Type is null ? null : PscpFrontEndResult.FormatTypeDisplay(symbol.Type),
+                    symbol.IsMutable));
+            }
+        }
+
+        private TextSpan? NameSpan(object node)
+            => _spans.TryGet(node, out _) ? _spans.GetName(node) : null;
+
         private void NoteReference(IdentifierExpression identifier, Symbol symbol)
         {
+            if (symbol.DeclarationSpan is TextSpan declaration && _spans.TryGet(identifier, out TextSpan reference))
+            {
+                Bindings.AddReference(reference, declaration);
+            }
+
             if (_topLevelFunctionDepth > 0
                 && symbol.Kind == SymbolKind.Field
                 && symbol.OwnerType is null
@@ -400,7 +429,7 @@ internal static class PscpSemanticAnalyzer
             foreach ((string name, TypeInfo info) in _types) _global.DeclareType(name, info);
             foreach (FunctionDeclaration function in program.Functions)
             {
-                _global.DeclareValue(function.Name, new Symbol(SymbolKind.Function, Normalize(function.ReturnType), false) { Arity = function.Parameters.Count });
+                DeclareUserValue(_global, function.Name, new Symbol(SymbolKind.Function, Normalize(function.ReturnType), false, DeclarationSpan: NameSpan(function)) { Arity = function.Parameters.Count }, PscpDeclarationKind.Function);
             }
 
             foreach (DeclarationStatement declaration in program.GlobalStatements.OfType<DeclarationStatement>())
@@ -640,7 +669,7 @@ internal static class PscpSemanticAnalyzer
                 }
 
                 CheckBindingNames(parameter.Target);
-                DeclareBinding(parameter.Target, Normalize(parameter.Type), scope, parameter.Modifier is ArgumentModifier.Ref or ArgumentModifier.Out);
+                DeclareBinding(parameter.Target, Normalize(parameter.Type), scope, parameter.Modifier is ArgumentModifier.Ref or ArgumentModifier.Out, kind: PscpDeclarationKind.Parameter);
             }
         }
 
@@ -807,7 +836,7 @@ internal static class PscpSemanticAnalyzer
             {
                 if (statement is LocalFunctionStatement localFunction)
                 {
-                    scope.DeclareValue(localFunction.Function.Name, new Symbol(SymbolKind.Function, Normalize(localFunction.Function.ReturnType), false) { Arity = localFunction.Function.Parameters.Count });
+                    DeclareUserValue(scope, localFunction.Function.Name, new Symbol(SymbolKind.Function, Normalize(localFunction.Function.ReturnType), false, DeclarationSpan: NameSpan(localFunction.Function)) { Arity = localFunction.Function.Parameters.Count }, PscpDeclarationKind.Function);
                 }
             }
 
@@ -1824,7 +1853,7 @@ internal static class PscpSemanticAnalyzer
                 scope.DeclaredLocals.Add(designation.Name);
                 TypeSyntax? type = Normalize(designation.Type)
                     ?? (pattern.Designations.Count == 1 && pattern.Text.StartsWith("var ", StringComparison.Ordinal) ? UnwrapNullable(operandType) : null);
-                scope.DeclareValue(designation.Name, new Symbol(SymbolKind.Local, type, false));
+                DeclareUserValue(scope, designation.Name, new Symbol(SymbolKind.Local, type, false, DeclarationSpan: _spans.TryGet(designation, out TextSpan declared) ? declared : null), PscpDeclarationKind.PatternVariable);
             }
         }
 
@@ -2251,7 +2280,7 @@ internal static class PscpSemanticAnalyzer
             for (int i = 0; i < lambda.Parameters.Count; i++)
             {
                 TypeSyntax? parameterType = Normalize(lambda.Parameters[i].Type) ?? (i < parameterTypes.Count ? parameterTypes[i] : null);
-                DeclareBinding(lambda.Parameters[i].Target, parameterType, lambdaScope, lambda.Parameters[i].Modifier is ArgumentModifier.Ref or ArgumentModifier.Out);
+                DeclareBinding(lambda.Parameters[i].Target, parameterType, lambdaScope, lambda.Parameters[i].Modifier is ArgumentModifier.Ref or ArgumentModifier.Out, kind: PscpDeclarationKind.Parameter);
             }
 
             return AnalyzeLambdaBody(lambda.Body, lambdaScope);
@@ -3550,19 +3579,19 @@ internal static class PscpSemanticAnalyzer
 
         // `isLocalDeclaration` marks a `let`/`var`/typed declaration or an `out` variable: the declarations that
         // keep their own name in the generated C# and so are checked for hiding (spec §5.1).
-        private void DeclareBinding(BindingTarget target, TypeSyntax? type, Scope scope, bool isMutable, bool isLocalDeclaration = false)
+        private void DeclareBinding(BindingTarget target, TypeSyntax? type, Scope scope, bool isMutable, bool isLocalDeclaration = false, PscpDeclarationKind kind = PscpDeclarationKind.Variable)
         {
             switch (target)
             {
                 case NameTarget nameTarget:
                 {
                     string? emittedName = isLocalDeclaration ? CheckLocalDeclaration(nameTarget, scope) : null;
-                    scope.DeclareValue(nameTarget.Name, new Symbol(SymbolKind.Local, type, isMutable, DeclarationSpan: _spans.TryGet(nameTarget, out TextSpan declared) ? declared : null) { EmittedName = emittedName, DeclarationTarget = nameTarget });
+                    DeclareUserValue(scope, nameTarget.Name, new Symbol(SymbolKind.Local, type, isMutable, DeclarationSpan: _spans.TryGet(nameTarget, out TextSpan declared) ? declared : null) { EmittedName = emittedName, DeclarationTarget = nameTarget }, kind);
                     scope.DeclaredLocals.Add(nameTarget.Name);
                     break;
                 }
                 case TupleTarget tupleTarget:
-                    for (int i = 0; i < tupleTarget.Elements.Count; i++) DeclareBinding(tupleTarget.Elements[i], TupleElement(type, i), scope, isMutable, isLocalDeclaration);
+                    for (int i = 0; i < tupleTarget.Elements.Count; i++) DeclareBinding(tupleTarget.Elements[i], TupleElement(type, i), scope, isMutable, isLocalDeclaration, kind);
                     break;
             }
         }
@@ -3687,11 +3716,32 @@ internal static class PscpSemanticAnalyzer
             return wider is NamedTypeSyntax { Name: "char" } ? new NamedTypeSyntax("int", Immutable.List<TypeSyntax>()) : wider;
         }
 
+        // A top-level binding is visible to every function regardless of order (spec §7.3), so it carries its
+        // declaration span from the start: a reference before the declaration still binds to it.
         private void PredeclareGlobalDeclaration(DeclarationStatement declaration, Scope scope)
         {
+            Dictionary<string, TextSpan> nameSpans = new(StringComparer.Ordinal);
+            foreach (BindingTarget target in declaration.Targets)
+            {
+                CollectNameSpans(target, nameSpans);
+            }
+
             foreach ((string name, TypeSyntax? type) in EnumerateNamedBindings(declaration))
             {
-                scope.DeclareValue(name, new Symbol(SymbolKind.Field, type, declaration.Mutability == MutabilityKind.Mutable));
+                scope.DeclareValue(name, new Symbol(SymbolKind.Field, type, declaration.Mutability == MutabilityKind.Mutable, DeclarationSpan: nameSpans.TryGetValue(name, out TextSpan span) ? span : null));
+            }
+        }
+
+        private void CollectNameSpans(BindingTarget target, Dictionary<string, TextSpan> spans)
+        {
+            switch (target)
+            {
+                case NameTarget nameTarget when _spans.TryGet(nameTarget, out TextSpan span):
+                    spans.TryAdd(nameTarget.Name, span);
+                    break;
+                case TupleTarget tupleTarget:
+                    foreach (BindingTarget element in tupleTarget.Elements) CollectNameSpans(element, spans);
+                    break;
             }
         }
 

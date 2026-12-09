@@ -1058,6 +1058,14 @@ public sealed partial class Parser
 
     // Names declared by a pattern: an identifier that directly follows a type (or `var`, or a positional or
     // property pattern) and ends its sub-pattern: `int v`, `var (a, b)`, `(int, int) t`, `{ Length: > 0 } s`.
+    // A designation records the span of its name, so the editor can rename and find a pattern variable.
+    private void AddDesignation(List<PatternDesignation> designations, Token token, TypeSyntax? type)
+    {
+        PatternDesignation designation = new(token.Text, type);
+        _spans.Set(designation, token.Span);
+        designations.Add(designation);
+    }
+
     private IReadOnlyList<PatternDesignation> CollectPatternDesignations(int start, int end)
     {
         List<PatternDesignation> designations = [];
@@ -1079,7 +1087,7 @@ public sealed partial class Parser
 
             if (IsInsideVarDesignation(start, i))
             {
-                designations.Add(new PatternDesignation(token.Text, null));
+                AddDesignation(designations, token, null);
                 continue;
             }
 
@@ -1087,20 +1095,20 @@ public sealed partial class Parser
             switch (previous.Kind)
             {
                 case TokenKind.Var:
-                    designations.Add(new PatternDesignation(token.Text, null));
+                    AddDesignation(designations, token, null);
                     break;
                 case TokenKind.CloseParen:
                 case TokenKind.CloseBrace:
-                    designations.Add(new PatternDesignation(token.Text, TryParseDesignationType(start, i)));
+                    AddDesignation(designations, token, TryParseDesignationType(start, i));
                     break;
                 case TokenKind.Identifier:
                 case TokenKind.CloseBracket:
                 case TokenKind.Question:
-                    designations.Add(new PatternDesignation(token.Text, TryParseDesignationType(start, i)));
+                    AddDesignation(designations, token, TryParseDesignationType(start, i));
                     break;
                 case TokenKind.GreaterThan when i - 2 >= start && _tokens[i - 2].Kind is TokenKind.Identifier or TokenKind.GreaterThan or TokenKind.CloseBracket or TokenKind.CloseParen or TokenKind.Question:
                     // `List<int> xs`: the `>` closes a type argument list rather than starting a relational pattern.
-                    designations.Add(new PatternDesignation(token.Text, TryParseDesignationType(start, i)));
+                    AddDesignation(designations, token, TryParseDesignationType(start, i));
                     break;
             }
         }

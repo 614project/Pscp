@@ -557,6 +557,16 @@ internal sealed partial class PscpAnalyzer
             return null;
         }
 
+        // Guide §2: the semantic analyzer's type is authoritative when it typed exactly this expression. The token
+        // inference below covers what it did not (a file with syntax errors, a synthetic lambda binding).
+        Token first = state.Tokens[start];
+        Token last = state.Tokens[endExclusive - 1];
+        TextSpan span = new(first.Position, Math.Max(0, last.Position + last.Text.Length - first.Position));
+        if (state.FrontEnd?.GetExpressionTypeDisplay(span) is string frontEndType)
+        {
+            return frontEndType;
+        }
+
         if (TryInferIntrinsicCallType(state, scope, start, endExclusive, out string? intrinsicCallType))
         {
             return intrinsicCallType;
@@ -654,10 +664,7 @@ internal sealed partial class PscpAnalyzer
             return PromoteNumericType(left, right);
         }
 
-        Token first = state.Tokens[start];
-        Token last = state.Tokens[endExclusive - 1];
-        TextSpan span = new(first.Position, Math.Max(0, last.Position + last.Text.Length - first.Position));
-        return state.FrontEnd?.GetExpressionTypeDisplay(span);
+        return null;
     }
 
     private static string? InferBitwiseType(string? left, string? right)
@@ -1000,6 +1007,12 @@ internal sealed partial class PscpAnalyzer
         string receiverName = receiverType ?? BuildCompactText(state.Tokens, start, dot);
         bool instanceContext = receiverType is not null;
         if (instanceContext && IsCollectionLikeReceiver(receiverName, instanceContext)
+            && TryInferCallbackMemberReturnType(state, scope, receiverName, memberName, openParen, out type))
+        {
+            return true;
+        }
+
+        if (instanceContext && IsCollectionLikeReceiver(receiverName, instanceContext)
             && TryInferCollectionMemberReturnType(receiverName, memberName, out type))
         {
             return type is not null;
@@ -1025,10 +1038,91 @@ internal sealed partial class PscpAnalyzer
             "find" => $"{elementType}?",
             "sort" or "sortBy" or "sortWith" or "distinct" or "reverse" or "copy" => $"{elementType}[]",
             "groupCount" or "freq" or "index" => $"Dictionary<{elementType}, int>",
-            "map" or "filter" or "fold" or "scan" or "mapFold" => null,
+            "filter" => $"{elementType}[]",
             _ => null,
         };
         return type is not null;
+    }
+
+    // Spec §13 collection helpers that take a callback: the result type follows the callback (`map`) or the seed
+    // (`fold`, `scan`, `mapFold`), as the semantic analyzer infers them. Used when the front end has no type.
+    private bool TryInferCallbackMemberReturnType(AnalyzerState state, Scope scope, string receiverType, string memberName, int openParen, out string? type)
+    {
+        type = null;
+        string? elementType = InferElementType(receiverType);
+        if (string.IsNullOrWhiteSpace(elementType))
+        {
+            return false;
+        }
+
+        switch (memberName)
+        {
+            case "map" when TryReadArgumentBounds(state.Tokens, openParen, 1, out IReadOnlyList<(int Start, int EndExclusive)>? mapArgs):
+            {
+                string? mapped = InferLambdaResultType(state, scope, mapArgs![0].Start, mapArgs[0].EndExclusive, [elementType]);
+                type = mapped is null ? null : $"{mapped}[]";
+                break;
+            }
+            case "fold" or "scan" or "mapFold" when TryReadArgumentBounds(state.Tokens, openParen, 2, out IReadOnlyList<(int Start, int EndExclusive)>? foldArgs):
+            {
+                string? seed = InferExpressionType(state, scope, foldArgs![0].Start, foldArgs[0].EndExclusive);
+                if (memberName == "mapFold")
+                {
+                    string? result = InferLambdaResultType(state, scope, foldArgs[1].Start, foldArgs[1].EndExclusive, [seed, elementType]);
+                    IReadOnlyList<string>? parts = SplitTupleElementTypes(result);
+                    if (parts is { Count: 2 })
+                    {
+                        type = $"({parts[0]}[], {seed ?? parts[1]})";
+                    }
+
+                    break;
+                }
+
+                seed ??= InferLambdaResultType(state, scope, foldArgs[1].Start, foldArgs[1].EndExclusive, [null, elementType]);
+                type = seed is null ? null : memberName == "scan" ? $"{seed}[]" : seed;
+                break;
+            }
+        }
+
+        return type is not null;
+    }
+
+    // The type of a lambda's result, with its parameters bound to `parameterTypes`: `x => e`, `(a, b) => e`, or a
+    // block body whose last statement is the value.
+    private string? InferLambdaResultType(AnalyzerState state, Scope scope, int start, int endExclusive, IReadOnlyList<string?> parameterTypes)
+    {
+        int arrow = FindTopLevelToken(state.Tokens, start, endExclusive, TokenKind.FatArrow);
+        if (arrow < 0)
+        {
+            return null;
+        }
+
+        List<int> parameterTokens = [];
+        for (int i = start; i < arrow; i++)
+        {
+            if (state.Tokens[i].Kind == TokenKind.Identifier
+                && (i + 1 >= arrow || state.Tokens[i + 1].Kind is TokenKind.Comma or TokenKind.CloseParen or TokenKind.FatArrow))
+            {
+                parameterTokens.Add(i);
+            }
+        }
+
+        Scope lambdaScope = new(scope, state.Tokens[start].Position, scope.EndOffset);
+        for (int i = 0; i < parameterTokens.Count; i++)
+        {
+            AddSyntheticInferenceBinding(lambdaScope, state.Tokens[parameterTokens[i]], i < parameterTypes.Count ? parameterTypes[i] : null);
+        }
+
+        int bodyStart = SkipSeparators(state.Tokens, arrow + 1, endExclusive);
+        if (bodyStart < endExclusive && state.Tokens[bodyStart].Kind == TokenKind.OpenBrace)
+        {
+            int close = FindMatching(state.Tokens, bodyStart, TokenKind.OpenBrace, TokenKind.CloseBrace, endExclusive);
+            int bodyEnd = close < 0 ? endExclusive : close;
+            int tailStart = FindLastStatementStart(state.Tokens, bodyStart + 1, bodyEnd);
+            return tailStart < bodyEnd ? InferExpressionType(state, lambdaScope, tailStart, bodyEnd) : null;
+        }
+
+        return bodyStart < endExclusive ? InferExpressionType(state, lambdaScope, bodyStart, endExclusive) : null;
     }
 
     private static string? InferElementType(string type)

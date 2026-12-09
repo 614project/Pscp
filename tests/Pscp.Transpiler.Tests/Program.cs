@@ -1498,6 +1498,8 @@ internal static class TestRunner
         VerifyIntrinsicCatalogsAgree(failures);
         VerifyConditionalAssignment(failures);
         VerifyIssueRegressionShapes(failures);
+        VerifyAnalyzerFrontEndBindings(failures);
+        await VerifyLanguageServerCStyleForAndPatternVariableRenameAsync(failures);
         await VerifyLanguageServerDiagnosticsAndIntrinsicCompletionAsync(failures);
         await VerifyLanguageServerDotNetCompletionAsync(failures);
         await VerifyLanguageServerCollectionCompletionRenameAndFreshDiagnosticsAsync(failures);
@@ -3078,6 +3080,133 @@ internal static class TestRunner
         if (edits != 2)
         {
             failures.Add($"LanguageServerLocalHidesDotNetType: renaming the local `Math` edited {edits} places, expected 2.");
+        }
+    }
+
+    private static Pscp.LanguageServer.PscpAnalysisResult AnalyzeForEditor(string source)
+    {
+        string text = NormalizeSource(source);
+        return new Pscp.LanguageServer.PscpAnalyzer().Analyze(
+            new Pscp.LanguageServer.DocumentSnapshot(new Uri("file:///bindings.pscp"), 1, text, new Pscp.LanguageServer.LineIndex(text)));
+    }
+
+    // The spans every reference of the symbol declared at the `occurrence`-th `name` points at, or null when
+    // that token is not bound to a symbol.
+    private static int[]? ReferenceStartsOf(Pscp.LanguageServer.PscpAnalysisResult analysis, string name, int occurrence = 0)
+    {
+        int[] positions = analysis.Tokens
+            .Select((token, index) => (token, index))
+            .Where(pair => pair.token.Kind == TokenKind.Identifier && pair.token.Text == name)
+            .Select(pair => pair.index)
+            .ToArray();
+        if (occurrence >= positions.Length || !analysis.TokenToSymbolId.TryGetValue(positions[occurrence], out string? symbolId))
+        {
+            return null;
+        }
+
+        return analysis.References.Where(reference => reference.SymbolId == symbolId).Select(reference => reference.Span.Start).OrderBy(start => start).ToArray();
+    }
+
+    private static string? DeclaredTypeOf(Pscp.LanguageServer.PscpAnalysisResult analysis, string name)
+        => analysis.Symbols.FirstOrDefault(symbol => symbol.Name == name && !symbol.IsIntrinsic)?.TypeDisplay;
+
+    // Issue #16: the editor binds names like the transpiler (C-style `for` and pattern variables, forward
+    // references) and infers the callback helpers, with the token inference as fallback for broken files.
+    private static void VerifyAnalyzerFrontEndBindings(List<string> failures)
+    {
+        Pscp.LanguageServer.PscpAnalysisResult issue = AnalyzeForEditor("""
+            let Math = 42
+            += Math
+            for (int idx = 0; idx < 3; idx++) {
+                += idx
+            }
+            object o = 5
+            if o is int v then += v
+            """);
+        if (ReferenceStartsOf(issue, "idx") is not { Length: 4 })
+        {
+            failures.Add($"AnalyzerFrontEndBindings: C-style `for` variable `idx` has references [{string.Join(", ", ReferenceStartsOf(issue, "idx") ?? [])}], expected 4.");
+        }
+
+        if (ReferenceStartsOf(issue, "v") is not { Length: 2 })
+        {
+            failures.Add($"AnalyzerFrontEndBindings: pattern variable `v` has references [{string.Join(", ", ReferenceStartsOf(issue, "v") ?? [])}], expected 2.");
+        }
+
+        if (ReferenceStartsOf(issue, "Math", 1) is not { Length: 2 })
+        {
+            failures.Add("AnalyzerFrontEndBindings: `+= Math` is not bound to the local `Math`.");
+        }
+
+        // A local of a function is not visible before its declaration (spec §5.1); a function and a top-level
+        // variable read inside a function body are (spec §7.3, §10.2).
+        Pscp.LanguageServer.PscpAnalysisResult forward = AnalyzeForEditor("""
+            += solve()
+            int solve() {
+                += later
+                let later = helper
+                later
+            }
+            let helper = 10
+            """);
+        if (ReferenceStartsOf(forward, "later") is not null)
+        {
+            failures.Add("AnalyzerFrontEndBindings: `later` used before its declaration in the same block was bound to it.");
+        }
+
+        if (ReferenceStartsOf(forward, "later", 1) is not { Length: 2 })
+        {
+            failures.Add($"AnalyzerFrontEndBindings: the local `later` has references [{string.Join(", ", ReferenceStartsOf(forward, "later", 1) ?? [])}], expected its declaration and the tail.");
+        }
+
+        if (ReferenceStartsOf(forward, "solve") is not { Length: 2 })
+        {
+            failures.Add("AnalyzerFrontEndBindings: the call to `solve` before its declaration is not bound to it.");
+        }
+
+        if (ReferenceStartsOf(forward, "helper") is not { Length: 2 })
+        {
+            failures.Add("AnalyzerFrontEndBindings: the top-level `helper` read inside `solve` is not bound to it.");
+        }
+
+        const string helpers = """
+            let xs = [1, 2, 3]
+            let doubled = xs.map(x => x * 2L)
+            let odd = xs.filter(x => x % 2 == 1)
+            let total = xs.fold(0L, (acc, x) => acc + x)
+            let prefix = xs.scan(0, (acc, x) => acc + x)
+            let named = xs.map(x => $"{x}")
+            """;
+        foreach ((string label, string source) in new[] { ("front end", helpers), ("token fallback", helpers + "\nlet = \n") })
+        {
+            Pscp.LanguageServer.PscpAnalysisResult inferred = AnalyzeForEditor(source);
+            foreach ((string name, string expected) in new[] { ("doubled", "long[]"), ("odd", "int[]"), ("total", "long"), ("prefix", "int[]"), ("named", "string[]") })
+            {
+                string? actual = DeclaredTypeOf(inferred, name);
+                if (actual != expected)
+                {
+                    failures.Add($"AnalyzerFrontEndBindings ({label}): `{name}` has type {actual ?? "(none)"}, expected {expected}.");
+                }
+            }
+        }
+    }
+
+    private static async Task VerifyLanguageServerCStyleForAndPatternVariableRenameAsync(List<string> failures)
+    {
+        await using LspProbeSession session = await LspProbeSession.StartAsync(
+            FindWorkspaceRoot(),
+            NormalizeSource("for (int idx = 0; idx < 3; idx++) {\n    += idx\n}\nobject o = 5\nif o is int v then += v"));
+        _ = await session.ReadDiagnosticsAsync();
+        int idxEdits = await session.RequestRenameEditCountAsync(1, 7, "k");
+        if (idxEdits != 4)
+        {
+            failures.Add($"LanguageServerCStyleForAndPatternVariableRename: renaming `idx` edited {idxEdits} places, expected 4.");
+        }
+
+        int patternEdits = await session.RequestRenameEditCountAsync(4, 12, "w");
+        if (patternEdits != 2)
+        {
+            failures.Add($"LanguageServerCStyleForAndPatternVariableRename: renaming `v` edited {patternEdits} places, expected 2.");
         }
     }
 

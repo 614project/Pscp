@@ -27,13 +27,13 @@ public sealed class SyntaxSpans
     public TextSpan GetName(object? node)
         => node is not null && _nameSpans.TryGetValue(node, out TextSpan span) ? span : Get(node);
 
-    internal IEnumerable<Expression> FindExpressions(TextSpan target)
+    internal IEnumerable<(Expression Expression, TextSpan Span)> AllExpressions()
     {
         foreach ((object node, TextSpan span) in _spans)
         {
-            if (span == target && node is Expression expression)
+            if (node is Expression expression)
             {
-                yield return expression;
+                yield return (expression, span);
             }
         }
     }
