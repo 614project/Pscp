@@ -594,7 +594,7 @@ class PscpClient {
       this.pending.delete(id);
     }
 
-    for (const timer of this.changeTimers.values()) {
+    for (const { timer } of this.changeTimers.values()) {
       clearTimeout(timer);
     }
     this.changeTimers.clear();
@@ -628,6 +628,12 @@ class PscpClient {
 
     if (!this.process || !this.process.stdin.writable) {
       throw new Error('PSCP language server is not running.');
+    }
+
+    // The server answers from the text it has, so an edit still waiting for its debounce goes out first.
+    const uri = params && params.textDocument && params.textDocument.uri;
+    if (uri && this.changeTimers.has(uri)) {
+      this.changeTimers.get(uri).send();
     }
 
     const id = this.nextRequestId++;
@@ -715,10 +721,11 @@ class PscpClient {
     const key = document.uri.toString();
     const existing = this.changeTimers.get(key);
     if (existing) {
-      clearTimeout(existing);
+      clearTimeout(existing.timer);
     }
 
-    const timer = setTimeout(() => {
+    const send = () => {
+      clearTimeout(timer);
       this.changeTimers.delete(key);
       this.notify('textDocument/didChange', {
         textDocument: {
@@ -731,11 +738,21 @@ class PscpClient {
           }
         ]
       });
-    }, DID_CHANGE_DEBOUNCE_MS);
-    this.changeTimers.set(key, timer);
+    };
+    const timer = setTimeout(send, DID_CHANGE_DEBOUNCE_MS);
+    this.changeTimers.set(key, { timer, send });
   }
 
   async didClose(document) {
+    // An edit still waiting for its debounce must not reach the server after the close: it would open the
+    // document again there and bring its diagnostics back.
+    const key = document.uri.toString();
+    const pending = this.changeTimers.get(key);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.changeTimers.delete(key);
+    }
+
     if (!this.process) {
       return;
     }
@@ -2121,6 +2138,8 @@ function mapCompletionKind(kind) {
 module.exports = {
   activate,
   deactivate,
+  // Exercised by test/client.js.
+  _PscpClient: PscpClient,
   // Protocol-to-VS Code converters, exercised by test/smoke.js.
   _converters: {
     fromCompletionList,
