@@ -9,6 +9,8 @@ internal sealed partial class CSharpEmitter
     private readonly CodeWriter _writer = new();
     private readonly Stack<TypeDeclaration> _currentTypeStack = new();
     private readonly HashSet<DeclarationStatement> _hoistedGlobalDeclarations = [];
+    // The hoisted declarations written as `const` fields: they have no initialization statement.
+    private readonly HashSet<DeclarationStatement> _hoistedConstants = [];
     private readonly HashSet<string> _declaredTypeNames = new(StringComparer.Ordinal);
     private readonly HashSet<string> _declaredValueNames = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Stack<string>> _identifierAliases = new(StringComparer.Ordinal);
@@ -377,6 +379,19 @@ internal sealed partial class CSharpEmitter
         {
             if (!TryGetFieldEntries(declaration, out IReadOnlyList<(string Name, TypeSyntax Type, Expression? Initializer)>? entries))
             {
+                continue;
+            }
+
+            // A constant that functions read (`let MOD = 998244353`) stays a C# constant, so that the JIT can turn
+            // `x % MOD` into a multiplication. C# rejects a division by a constant zero, which must stay a
+            // run-time error, so a zero stays a field.
+            if (TryGetConstDeclaration(declaration, out string? constTypeText, out string? constText)
+                && !(PscpSyntaxFacts.TryEvaluateIntegerConstant(declaration.Initializer!, out long constValue) && constValue == 0))
+            {
+                string constName = entries!.Single().Name;
+                _writer.WriteLine($"private const {constTypeText} {constName} = {constText};");
+                _constNames.Add(constName);
+                _hoistedConstants.Add(declaration);
                 continue;
             }
 
@@ -951,7 +966,7 @@ internal sealed partial class CSharpEmitter
     {
         foreach (Statement statement in block.Statements)
         {
-            if (statement is DeclarationStatement typeConstant && _typeVisibleConstants.Contains(typeConstant))
+            if (statement is DeclarationStatement constant && (_typeVisibleConstants.Contains(constant) || _hoistedConstants.Contains(constant)))
             {
                 continue;
             }
@@ -1186,6 +1201,21 @@ internal sealed partial class CSharpEmitter
 
     private bool TryEmitConstDeclaration(DeclarationStatement declaration, string name)
     {
+        if (!TryGetConstDeclaration(declaration, out string? typeText, out string? initializerText))
+        {
+            return false;
+        }
+
+        _writer.WriteLine($"const {typeText} {name} = {initializerText};");
+        _constNames.Add(name);
+        return true;
+    }
+
+    // Whether an immutable declaration can be a C# `const`, with the type and the value to write.
+    private bool TryGetConstDeclaration(DeclarationStatement declaration, out string? typeText, out string? initializerText)
+    {
+        typeText = null;
+        initializerText = null;
         if (declaration.Mutability != MutabilityKind.Immutable
             || declaration.Initializer is null
             || declaration.Targets.Count != 1
@@ -1195,7 +1225,7 @@ internal sealed partial class CSharpEmitter
             return false;
         }
 
-        if (!TryGetConstInitializer(declaration.Initializer, out string? initializerText, out string? literalType)
+        if (!TryGetConstInitializer(declaration.Initializer, out initializerText, out string? literalType)
             || literalType is null)
         {
             return false;
@@ -1203,15 +1233,8 @@ internal sealed partial class CSharpEmitter
 
         TypeSyntax? effectiveType = NormalizeSizedTypeOrNull(declaration.ExplicitType)
             ?? NormalizeSizedTypeOrNull(_semantic?.GetExpressionType(declaration.Initializer));
-        string? typeText = effectiveType is null ? literalType : TryGetConstTypeText(effectiveType);
-        if (typeText is null || !IsConstInitializerCompatible(typeText, literalType))
-        {
-            return false;
-        }
-
-        _writer.WriteLine($"const {typeText} {name} = {initializerText};");
-        _constNames.Add(name);
-        return true;
+        typeText = effectiveType is null ? literalType : TryGetConstTypeText(effectiveType);
+        return typeText is not null && IsConstInitializerCompatible(typeText, literalType);
     }
 
     private bool TryGetConstInitializer(Expression expression, out string? initializerText, out string? literalType)

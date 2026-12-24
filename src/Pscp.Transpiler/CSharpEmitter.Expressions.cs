@@ -109,7 +109,9 @@ internal sealed partial class CSharpEmitter
 
         if (_uncheckedDepth == 0
             && binary.Operator is BinaryOperator.Add or BinaryOperator.Subtract or BinaryOperator.Multiply or BinaryOperator.Divide or BinaryOperator.Modulo or BinaryOperator.ShiftLeft
-            && IsIntegralType(_semantic?.GetExpressionType(binary))
+            // The type of a top-level constant without a written type is not known inside a function;
+            // `unchecked` has no effect on operands of other types.
+            && (_semantic?.GetExpressionType(binary) is not TypeSyntax binaryType || IsIntegralType(binaryType))
             && IsCSharpConstant(binary.Left)
             && IsCSharpConstant(binary.Right))
         {
