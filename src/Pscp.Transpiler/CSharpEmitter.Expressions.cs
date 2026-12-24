@@ -454,10 +454,10 @@ internal sealed partial class CSharpEmitter
             : resultType;
 
     // `total += value`, checked in Debug for integers (§22.6).
-    private static string AccumulateStatement(string target, string value, TypeSyntax accumulatorType)
-        => accumulatorType is NamedTypeSyntax { TypeArguments.Count: 0, Name: "int" or "long" }
-            ? $"{target} = __PscpSeq.add({target}, {value});"
-            : $"{target} += {value};";
+    private string AccumulateStatement(string target, string value, TypeSyntax accumulatorType)
+        => UseValue(value, term => accumulatorType is NamedTypeSyntax { TypeArguments.Count: 0, Name: "int" or "long" }
+            ? $"{target} = __PscpSeq.add({target}, {term});"
+            : $"{target} += {term};");
 
     private bool TryEmitSpecializedStdinCall(string memberName, IReadOnlyList<ArgumentSyntax> arguments, out string? emitted)
     {
@@ -2989,7 +2989,7 @@ internal sealed partial class CSharpEmitter
         string keyName = NextTemporary("key");
         string selectorExpression = EmitLambdaBodyExpression(selector.Body, null, null, selector.Parameters[0].Target, itemName);
         string comparison = EmitPreferredComparison(keyName, bestKeyName, keyType, preferLower: name == "minBy");
-        string loop = EmitLoopOverSource(source!, itemName, $"var {keyName} = {selectorExpression}; if (!{hasValueName} || {comparison}) {{ {bestItemName} = {itemName}; {bestKeyName} = {keyName}; {hasValueName} = true; }}");
+        string loop = EmitLoopOverSource(source!, itemName, UseValue(selectorExpression, value => $"var {keyName} = {value}; if (!{hasValueName} || {comparison}) {{ {bestItemName} = {itemName}; {bestKeyName} = {keyName}; {hasValueName} = true; }}"));
         emitted = EmitValueBlock($"bool {hasValueName} = false; {EmitType(resultType)} {bestItemName} = default!; {EmitType(keyType)} {bestKeyName} = default!; {loop}{EmitDebugEmptySequenceCheckInline(hasValueName)}return {bestItemName};");
         return true;
     }
@@ -3150,7 +3150,7 @@ internal sealed partial class CSharpEmitter
         string valueName = NextTemporary("value");
         string valueExpression = EmitLambdaBodyExpression(generator.Body, generator.IndexTarget, indexName, generator.ItemTarget, itemName);
         string comparison = EmitPreferredComparison(valueName, bestName, resultType, preferLower);
-        return EmitLoopOverSource(generator.Source, itemName, $"var {valueName} = {valueExpression}; if (!{hasValueName} || {comparison}) {{ {bestName} = {valueName}; {hasValueName} = true; }}", indexName);
+        return EmitLoopOverSource(generator.Source, itemName, UseValue(valueExpression, value => $"var {valueName} = {value}; if (!{hasValueName} || {comparison}) {{ {bestName} = {valueName}; {hasValueName} = true; }}"), indexName);
     }
 
     private bool TryEmitDirectPredicateIntrinsic(CallExpression call, string name, Expression? receiver, IReadOnlyList<ArgumentSyntax> arguments, out string? emitted)
@@ -3168,7 +3168,7 @@ internal sealed partial class CSharpEmitter
             case "count":
             {
                 string countName = NextTemporary("count");
-                string loop = EmitLoopOverSource(source!, itemName, $"if ({predicateExpression}) {{ {countName}++; }}");
+                string loop = EmitLoopOverSource(source!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {countName}++; }}"));
                 emitted = EmitValueBlock($"int {countName} = 0; {loop} return {countName};");
                 return true;
             }
@@ -3176,7 +3176,7 @@ internal sealed partial class CSharpEmitter
             {
                 string resultName = NextTemporary("any");
                 string doneLabel = NextTemporary("done");
-                string loop = EmitLoopOverSource(source!, itemName, $"if ({predicateExpression}) {{ {resultName} = true; goto {doneLabel}; }}");
+                string loop = EmitLoopOverSource(source!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {resultName} = true; goto {doneLabel}; }}"));
                 emitted = EmitValueBlock($"bool {resultName} = false; {loop} {doneLabel}: ; return {resultName};");
                 return true;
             }
@@ -3184,7 +3184,7 @@ internal sealed partial class CSharpEmitter
             {
                 string resultName = NextTemporary("all");
                 string doneLabel = NextTemporary("done");
-                string loop = EmitLoopOverSource(source!, itemName, $"if (!({predicateExpression})) {{ {resultName} = false; goto {doneLabel}; }}");
+                string loop = EmitLoopOverSource(source!, itemName, UseValue(predicateExpression, value => $"if (!({value})) {{ {resultName} = false; goto {doneLabel}; }}"));
                 emitted = EmitValueBlock($"bool {resultName} = true; {loop} {doneLabel}: ; return {resultName};");
                 return true;
             }
@@ -3198,7 +3198,7 @@ internal sealed partial class CSharpEmitter
 
                 string resultName = NextTemporary("found");
                 string doneLabel = NextTemporary("done");
-                string loop = EmitLoopOverSource(source!, itemName, $"if ({predicateExpression}) {{ {resultName} = {itemName}; goto {doneLabel}; }}");
+                string loop = EmitLoopOverSource(source!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {resultName} = {itemName}; goto {doneLabel}; }}"));
                 emitted = EmitValueBlock($"{EmitType(resultType)} {resultName} = default; {loop} {doneLabel}: ; return {resultName};");
                 return true;
             }
@@ -3207,7 +3207,7 @@ internal sealed partial class CSharpEmitter
                 string indexName = NextTemporary("index");
                 string resultName = NextTemporary("found");
                 string doneLabel = NextTemporary("done");
-                string loop = EmitLoopOverSource(source!, itemName, $"if ({predicateExpression}) {{ {resultName} = {indexName}; goto {doneLabel}; }}", indexName);
+                string loop = EmitLoopOverSource(source!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {resultName} = {indexName}; goto {doneLabel}; }}"), indexName);
                 emitted = EmitValueBlock($"int {resultName} = -1; {loop} {doneLabel}: ; return {resultName};");
                 return true;
             }
@@ -3215,7 +3215,7 @@ internal sealed partial class CSharpEmitter
             {
                 string indexName = NextTemporary("index");
                 string foundName = NextTemporary("found");
-                string loop = EmitLoopOverSource(source!, itemName, $"if ({predicateExpression}) {{ {foundName} = {indexName}; }}", indexName);
+                string loop = EmitLoopOverSource(source!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {foundName} = {indexName}; }}"), indexName);
                 emitted = EmitValueBlock($"int {foundName} = -1; {loop} return {foundName};");
                 return true;
             }

@@ -33,6 +33,13 @@ internal sealed partial class CSharpEmitter
         return thunk;
     }
 
+    // A statement that uses `value` once and evaluates it unconditionally. When the value is a value block, such as
+    // the inner array of a nested builder, its statements run in place before the use instead of in a lambda.
+    private string UseValue(string value, Func<string, string> use)
+        => _valueBlocks.TryGetValue(value, out ValueBlock? block)
+            ? $"{{\n{block.Prelude}\n{use(block.Result)}\n}}"
+            : use(value);
+
     // Finds the single `return <result>;` at the end of a value block while ignoring `return` inside string/char
     // literals or nested lambda expressions (`parenDepth > 0`).
     private static bool TrySplitTopLevelValueBlock(string trimmed, out string? prelude, out string? result)

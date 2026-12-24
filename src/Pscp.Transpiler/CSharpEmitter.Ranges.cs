@@ -335,7 +335,7 @@ internal sealed partial class CSharpEmitter
         _writer.WriteLine(header);
         _writer.WriteLine("{");
         _writer.Indent();
-        _writer.WriteLine($"{arrayName}[{slotName}] = {valueExpression()};");
+        _writer.WriteLine(UseValue(valueExpression(), value => $"{arrayName}[{slotName}] = {value};"));
         _writer.Unindent();
         _writer.WriteLine("}");
     }
@@ -361,7 +361,7 @@ internal sealed partial class CSharpEmitter
             lines.Add(indexDeclaration);
         }
 
-        lines.Add($"{header} {{ {resultName}[{slotName}] = {valueExpression}; }}");
+        lines.Add($"{header} {{ {UseValue(valueExpression, value => $"{resultName}[{slotName}] = {value};")} }}");
         lines.Add($"return {resultName};");
 
         // A preprocessor directive must start its own line, also inside `__PscpThunk.run(() => { ... })`.

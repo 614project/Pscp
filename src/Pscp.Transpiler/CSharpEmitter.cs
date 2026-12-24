@@ -2072,7 +2072,7 @@ internal sealed partial class CSharpEmitter
                     string itemName = ChooseBindingName(builderElement.ItemTarget, "item");
                     string? indexName = builderElement.IndexTarget is null ? null : ChooseBindingName(builderElement.IndexTarget, "index");
                     string valueExpression = EmitLambdaBodyExpression(builderElement.Body, builderElement.IndexTarget, indexName, builderElement.ItemTarget, itemName);
-                    _writer.WriteLine(EmitLoopOverSource(builderElement.Source, itemName, addCall(valueExpression), indexName));
+                    _writer.WriteLine(EmitLoopOverSource(builderElement.Source, itemName, UseValue(valueExpression, addCall), indexName));
                     break;
                 }
             }
@@ -2144,6 +2144,9 @@ internal sealed partial class CSharpEmitter
             string valueName = NextTemporary("value");
             _writer.WriteLine($"bool {hasValueName} = false;");
             _writer.WriteLine($"{typeText} {name} = default!;");
+            string ValueStatement(string valueExpression)
+                => UseValue(valueExpression, value => $"var {valueName} = {value}; if (!{hasValueName} || {EmitPreferredComparison(valueName, name, declaredType, preferLower: intrinsicName == "min")}) {{ {name} = {valueName}; {hasValueName} = true; }}");
+
             if (minMaxSource is GeneratorExpression minMaxGenerator)
             {
                 string? indexName = minMaxGenerator.IndexTarget is null ? null : ChooseBindingName(minMaxGenerator.IndexTarget, "index");
@@ -2153,10 +2156,10 @@ internal sealed partial class CSharpEmitter
                     indexName,
                     minMaxGenerator.ItemTarget,
                     itemName,
-                    valueExpression => $"var {valueName} = {valueExpression}; if (!{hasValueName} || {EmitPreferredComparison(valueName, name, declaredType, preferLower: intrinsicName == "min")}) {{ {name} = {valueName}; {hasValueName} = true; }}",
+                    ValueStatement,
                     out string loweredLoopBody)
                     ? loweredLoopBody
-                    : $"var {valueName} = {EmitLambdaBodyExpression(minMaxGenerator.Body, minMaxGenerator.IndexTarget, indexName, minMaxGenerator.ItemTarget, itemName)}; if (!{hasValueName} || {EmitPreferredComparison(valueName, name, declaredType, preferLower: intrinsicName == "min")}) {{ {name} = {valueName}; {hasValueName} = true; }}";
+                    : ValueStatement(EmitLambdaBodyExpression(minMaxGenerator.Body, minMaxGenerator.IndexTarget, indexName, minMaxGenerator.ItemTarget, itemName));
                 _writer.WriteLine(EmitLoopOverSource(minMaxGenerator.Source, itemName, loopBody, indexName));
             }
             else
@@ -2204,7 +2207,7 @@ internal sealed partial class CSharpEmitter
             _writer.WriteLine($"bool {hasValueName} = false;");
             _writer.WriteLine($"{typeText} {name} = default!;");
             _writer.WriteLine($"{EmitType(keyType)} {bestKeyName} = default!;");
-            _writer.WriteLine(EmitLoopOverSource(minBySource!, itemName, $"var {keyName} = {selectorExpression}; if (!{hasValueName} || {EmitPreferredComparison(keyName, bestKeyName, keyType, preferLower: intrinsicName == "minBy")}) {{ {name} = {itemName}; {bestKeyName} = {keyName}; {hasValueName} = true; }}"));
+            _writer.WriteLine(EmitLoopOverSource(minBySource!, itemName, UseValue(selectorExpression, value => $"var {keyName} = {value}; if (!{hasValueName} || {EmitPreferredComparison(keyName, bestKeyName, keyType, preferLower: intrinsicName == "minBy")}) {{ {name} = {itemName}; {bestKeyName} = {keyName}; {hasValueName} = true; }}")));
             EmitDebugEmptySequenceCheckStatement(hasValueName);
             return true;
         }
@@ -2217,32 +2220,32 @@ internal sealed partial class CSharpEmitter
             {
                 case "count":
                     _writer.WriteLine($"{typeText} {name} = 0;");
-                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, $"if ({predicateExpression}) {{ {name}++; }}"));
+                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {name}++; }}")));
                     return true;
                 case "any":
                     _writer.WriteLine($"{typeText} {name} = false;");
-                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, $"if ({predicateExpression}) {{ {name} = true; break; }}"));
+                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {name} = true; break; }}")));
                     return true;
                 case "all":
                     _writer.WriteLine($"{typeText} {name} = true;");
-                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, $"if (!({predicateExpression})) {{ {name} = false; break; }}"));
+                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, UseValue(predicateExpression, value => $"if (!({value})) {{ {name} = false; break; }}")));
                     return true;
                 case "find":
                     _writer.WriteLine($"{typeText} {name} = default!;");
-                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, $"if ({predicateExpression}) {{ {name} = {itemName}; break; }}"));
+                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {name} = {itemName}; break; }}")));
                     return true;
                 case "findIndex":
                 {
                     string indexName = NextTemporary("index");
                     _writer.WriteLine($"{typeText} {name} = -1;");
-                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, $"if ({predicateExpression}) {{ {name} = {indexName}; break; }}", indexName));
+                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {name} = {indexName}; break; }}"), indexName));
                     return true;
                 }
                 case "findLastIndex":
                 {
                     string indexName = NextTemporary("index");
                     _writer.WriteLine($"{typeText} {name} = -1;");
-                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, $"if ({predicateExpression}) {{ {name} = {indexName}; }}", indexName));
+                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {name} = {indexName}; }}"), indexName));
                     return true;
                 }
             }
@@ -2312,7 +2315,7 @@ internal sealed partial class CSharpEmitter
                 _writer.WriteLine(EmitLoopOverSource(
                     aggregation.Source,
                     itemName,
-                    EmitAggregationBodyValueStatement(aggregation.Body, prefix, wherePrefix, valueExpression => $"if ({valueExpression}) {{ {name}++; }}"),
+                    EmitAggregationBodyValueStatement(aggregation.Body, prefix, wherePrefix, valueExpression => UseValue(valueExpression, value => $"if ({value}) {{ {name}++; }}")),
                     indexName));
                 return true;
             case "min":
@@ -2329,7 +2332,7 @@ internal sealed partial class CSharpEmitter
                         aggregation.Body,
                         prefix,
                         wherePrefix,
-                        valueExpression => $"var {valueName} = {valueExpression}; if (!{hasValueName} || {EmitPreferredComparison(valueName, name, declaredType, preferLower: aggregation.AggregatorName == "min")}) {{ {name} = {valueName}; {hasValueName} = true; }}"),
+                        valueExpression => UseValue(valueExpression, value => $"var {valueName} = {value}; if (!{hasValueName} || {EmitPreferredComparison(valueName, name, declaredType, preferLower: aggregation.AggregatorName == "min")}) {{ {name} = {valueName}; {hasValueName} = true; }}")),
                     indexName));
                 EmitDebugEmptySequenceCheckStatement(hasValueName);
                 return true;
