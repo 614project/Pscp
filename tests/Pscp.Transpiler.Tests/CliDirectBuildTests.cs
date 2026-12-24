@@ -29,7 +29,8 @@ internal static class CliDirectBuildTests
             ("edits", VerifyEditsAsync),
             ("errors", VerifyErrorsAsync),
             ("configurations", VerifyConfigurationsAsync),
-            ("a b 한글 (x)'s & #1 @k $z;w,v=1", VerifyEditsAsync),
+            // .NET on Windows separates its assembly list with `;` and cannot start any program below such a directory.
+            ("a b 한글 (x)'s & #1 @k $z,v=1" + (OperatingSystem.IsWindows() ? string.Empty : ";w"), VerifyEditsAsync),
             ("inherited", VerifyInheritedFilesAsync),
             ("damaged", VerifyDamagedFilesAsync),
             ("moved", VerifyMovedDirectoryAsync),
