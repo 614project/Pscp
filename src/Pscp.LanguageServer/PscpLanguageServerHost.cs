@@ -1580,6 +1580,16 @@ public static class PscpLanguageServerHost
             int previousIndex = tokenIndex >= 0 && analysis.Tokens[tokenIndex].Position >= offset
                 ? tokenIndex - 1
                 : tokenIndex;
+
+            // A name still being typed (`xs.Ad|`, `whi|`) is completed from what stands in front of it.
+            if (previousIndex >= 0
+                && analysis.Tokens[previousIndex] is { Kind: TokenKind.Identifier } typed
+                && typed.Position < offset
+                && offset <= typed.Position + typed.Text.Length)
+            {
+                previousIndex--;
+            }
+
             bool statementStart = previousIndex < 0;
             while (previousIndex >= 0 && analysis.Tokens[previousIndex].Kind is TokenKind.NewLine or TokenKind.Semicolon)
             {
@@ -1593,7 +1603,7 @@ public static class PscpLanguageServerHost
                 statementStart = true;
             }
 
-            if (previousKind == TokenKind.Dot)
+            if (previousKind is TokenKind.Dot or TokenKind.QuestionDot)
             {
                 int receiverIndex = previousIndex - 1;
                 while (receiverIndex >= 0 && analysis.Tokens[receiverIndex].Kind is TokenKind.NewLine or TokenKind.Semicolon)

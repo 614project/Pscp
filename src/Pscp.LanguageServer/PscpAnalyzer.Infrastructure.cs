@@ -729,7 +729,12 @@ internal sealed class AnalyzerState
 {
     private readonly List<PscpServerDiagnostic> _diagnostics = [];
     private readonly List<PscpServerSymbol> _symbols = [];
-    private readonly List<PscpServerReference> _references = [];
+    private readonly Dictionary<string, PscpServerSymbol> _symbolsById = new(StringComparer.Ordinal);
+    private readonly List<PscpServerReference?> _references = [];
+
+    // Positions in `_references` of the live references at each span, oldest first. Built when the front end
+    // starts to rebind; a reference it replaced leaves a null behind so the positions stay valid.
+    private Dictionary<TextSpan, List<int>>? _referencesBySpan;
     private readonly Dictionary<int, TokenClassificationBuilder> _tokenClassifications = [];
     private readonly List<PscpDocumentSymbolBuilder> _documentSymbolRoots = [];
     private readonly Stack<PscpDocumentSymbolBuilder> _documentSymbolStack = new();
@@ -826,6 +831,7 @@ internal sealed class AnalyzerState
             documentation);
 
         _symbols.Add(symbol);
+        _symbolsById[symbol.Id] = symbol;
         scope.Add(symbol);
         return symbol;
     }
@@ -894,7 +900,7 @@ internal sealed class AnalyzerState
     public void AddReference(PscpServerSymbol symbol, int tokenIndex, bool isDeclaration, bool isWrite)
     {
         Token token = Tokens[tokenIndex];
-        _references.Add(new PscpServerReference(symbol.Id, token.Span, isDeclaration, isWrite));
+        AppendReference(new PscpServerReference(symbol.Id, token.Span, isDeclaration, isWrite));
         _tokenToSymbolId[tokenIndex] = symbol.Id;
         if (!_hoverByTokenIndex.ContainsKey(tokenIndex) && !string.IsNullOrWhiteSpace(symbol.Documentation))
         {
@@ -902,19 +908,48 @@ internal sealed class AnalyzerState
         }
     }
 
+    private void AppendReference(PscpServerReference reference)
+    {
+        if (_referencesBySpan is not null)
+        {
+            IndexReference(reference.Span, _references.Count);
+        }
+
+        _references.Add(reference);
+    }
+
+    private void IndexReference(TextSpan span, int position)
+    {
+        if (!_referencesBySpan!.TryGetValue(span, out List<int>? positions))
+        {
+            _referencesBySpan[span] = positions = new List<int>(1);
+        }
+
+        positions.Add(position);
+    }
+
     // Moves the reference at `tokenIndex` to `symbol`, replacing what the token walk had bound there.
     public void RebindReference(PscpServerSymbol symbol, int tokenIndex, bool isDeclaration)
     {
         Token token = Tokens[tokenIndex];
-        int existing = _references.FindIndex(reference => reference.Span == token.Span);
-        bool isWrite = false;
-        if (existing >= 0)
+        if (_referencesBySpan is null)
         {
-            isWrite = _references[existing].IsWrite;
-            _references.RemoveAt(existing);
+            _referencesBySpan = [];
+            for (int i = 0; i < _references.Count; i++)
+            {
+                IndexReference(_references[i]!.Span, i);
+            }
         }
 
-        _references.Add(new PscpServerReference(symbol.Id, token.Span, isDeclaration, isWrite));
+        bool isWrite = false;
+        if (_referencesBySpan.TryGetValue(token.Span, out List<int>? positions) && positions.Count > 0)
+        {
+            isWrite = _references[positions[0]]!.IsWrite;
+            _references[positions[0]] = null;
+            positions.RemoveAt(0);
+        }
+
+        AppendReference(new PscpServerReference(symbol.Id, token.Span, isDeclaration, isWrite));
         _tokenToSymbolId[tokenIndex] = symbol.Id;
         if (!string.IsNullOrWhiteSpace(symbol.Documentation))
         {
@@ -930,8 +965,7 @@ internal sealed class AnalyzerState
     {
         if (_tokenToSymbolId.TryGetValue(tokenIndex, out string? id))
         {
-            symbol = _symbols.FirstOrDefault(candidate => candidate.Id == id);
-            return symbol is not null;
+            return _symbolsById.TryGetValue(id, out symbol);
         }
 
         symbol = null;
@@ -1024,7 +1058,7 @@ internal sealed class AnalyzerState
             Tokens = Tokens,
             Diagnostics = _diagnostics.OrderBy(d => d.Span.Start).ToArray(),
             Symbols = _symbols.OrderBy(s => s.SelectionSpan.Start).ToArray(),
-            References = _references.OrderBy(r => r.Span.Start).ToArray(),
+            References = _references.OfType<PscpServerReference>().OrderBy(r => r.Span.Start).ToArray(),
             SemanticTokens = _tokenClassifications
                 .OrderBy(pair => pair.Key)
                 .Select(pair => new SemanticTokenClassification(
@@ -1033,14 +1067,14 @@ internal sealed class AnalyzerState
                     pair.Value.Modifiers.OrderBy(x => x, StringComparer.Ordinal).ToArray()))
                 .ToArray(),
             DocumentSymbols = _documentSymbolRoots.OrderBy(symbol => symbol.Range.Start).Select(symbol => symbol.Build()).ToArray(),
-            TokenToSymbolId = new Dictionary<int, string>(_tokenToSymbolId),
-            HoverByTokenIndex = new Dictionary<int, PscpHoverEntry>(_hoverByTokenIndex),
+            TokenToSymbolId = _tokenToSymbolId,
+            HoverByTokenIndex = _hoverByTokenIndex,
             IntrinsicMembers = new Dictionary<int, PscpCompletionEntry>(_intrinsicMembers),
             TypeMembers = _typeMembers.ToDictionary(
                 pair => pair.Key,
                 pair => (IReadOnlyDictionary<string, PscpServerSymbol>)new Dictionary<string, PscpServerSymbol>(pair.Value, StringComparer.Ordinal),
                 StringComparer.Ordinal),
-            Signatures = new Dictionary<string, PscpSignatureEntry>(Signatures, StringComparer.Ordinal),
+            Signatures = Signatures,
             CodeActions = _codeActions.ToArray(),
             InlayHints = _inlayHints.ToArray(),
         };

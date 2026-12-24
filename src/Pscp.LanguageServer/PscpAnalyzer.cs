@@ -195,10 +195,10 @@ internal sealed partial class PscpAnalyzer
                 continue;
             }
 
-            for (int i = 0; i < state.Tokens.Count; i++)
+            for (int i = FirstTokenAt(state.Tokens, diagnostic.Span.Start); i < state.Tokens.Count && state.Tokens[i].Position == diagnostic.Span.Start; i++)
             {
                 Token token = state.Tokens[i];
-                if (token.Position != diagnostic.Span.Start || token.Kind != TokenKind.Identifier)
+                if (token.Kind != TokenKind.Identifier)
                 {
                     continue;
                 }
@@ -216,6 +216,26 @@ internal sealed partial class PscpAnalyzer
                 break;
             }
         }
+    }
+
+    private static int FirstTokenAt(IReadOnlyList<Token> tokens, int position)
+    {
+        int low = 0;
+        int high = tokens.Count;
+        while (low < high)
+        {
+            int middle = (low + high) / 2;
+            if (tokens[middle].Position < position)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        return low;
     }
 
     // Guide §7.2: a data-structure rewrite operator shows the .NET method it calls and that method's return
@@ -341,6 +361,10 @@ internal sealed partial class PscpAnalyzer
             Token token = state.Tokens[index];
             switch (token.Kind)
             {
+                case TokenKind.CloseBrace:
+                    // An unmatched `}`: every statement ends in front of it, so nothing else would step over it.
+                    index++;
+                    break;
                 case TokenKind.OpenBrace:
                 {
                     int close = FindMatching(state.Tokens, index, TokenKind.OpenBrace, TokenKind.CloseBrace, endExclusive);
@@ -1768,6 +1792,9 @@ internal sealed partial class PscpAnalyzer
         return $"```pscp\n{shape}\n```\n\nInput shorthand: it reads {count} from `stdin`. A `char` element is read character by character, so a grid reads the same whether or not its rows carry spaces.\n\n→ C#: `__pscp_stdin.{reader}` per element\n\n[Spec §17.1 선언 기반 입력 shorthand]({DiagnosticCodes.SpecUrl}#{Uri.EscapeDataString("171-선언-기반-입력-shorthand")})";
     }
 
+    private static readonly string ConstLoweringLink =
+        $"[Spec §9.6 const / readonly lowering]({DiagnosticCodes.SpecUrl}#{Uri.EscapeDataString("96-const--readonly-lowering")})";
+
     // Guide §7.2: a binding shows its declaration form, its type, whether it is immutable, and what the
     // binding lowers to (spec §9.6).
     private static string BuildSymbolDocumentation(
@@ -1810,7 +1837,7 @@ internal sealed partial class PscpAnalyzer
             lines.Add($"→ C#: `{type} {name} = ...;`{(topLevel ? "  (a local of the generated entry point)" : string.Empty)}");
         }
 
-        lines.Add($"[Spec §9.6 const / readonly lowering]({DiagnosticCodes.SpecUrl}#{Uri.EscapeDataString("96-const--readonly-lowering")})");
+        lines.Add(ConstLoweringLink);
         return string.Join("\n\n", lines);
     }
 

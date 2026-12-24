@@ -24,7 +24,7 @@ internal static class Program
         => args is ["cli"] ? TestRunner.RunCliAsync() : TestRunner.RunAsync();
 }
 
-internal static class TestRunner
+internal static partial class TestRunner
 {
     public static async Task<int> RunCliAsync()
     {
@@ -1538,6 +1538,7 @@ internal static class TestRunner
         await VerifyLanguageServerMalformedMessagesAsync(failures);
         await VerifyLanguageServerLocalHidesDotNetTypeAsync(failures);
         await VerifyLanguageServerDestructuringAndV07InferenceAsync(failures);
+        await VerifyLanguageServerEditingAsync(workspaceRoot, failures);
         await VerifyCliLargeStdinEarlyExitAsync(workspaceRoot, generatedRoot, failures);
         await VerifyCliTranspilePrintKeepsStdoutCleanAsync(workspaceRoot, generatedRoot, failures);
         await CliDirectBuildTests.VerifyAsync(workspaceRoot, generatedRoot, failures);
@@ -4550,6 +4551,9 @@ internal static class TestRunner
             string escapedSource = JsonEncodedText.Encode(source).ToString();
             await SendAsync($"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"{_uri}\",\"version\":{version}}},\"contentChanges\":[{{\"text\":\"{escapedSource}\"}}]}}}}");
         }
+
+        // For a server that no longer answers; `DisposeAsync` still has to follow.
+        public void Kill() => _process.Kill();
 
         public async ValueTask DisposeAsync()
         {
