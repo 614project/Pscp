@@ -41,6 +41,12 @@ static partial class PscpCli
     // The build output is kept only to be shown when the build fails, so standard output stays the program's.
     private static async Task<ProcessResult> BuildGeneratedProgramAsync(SdkLayout layout, string configuration)
     {
+        if (await TryBuildDirectlyAsync(layout, configuration))
+        {
+            return new ProcessResult(0, string.Empty);
+        }
+
+        await PrepareFullBuildAsync(layout, configuration);
         ProcessStartInfo startInfo = CreateDotnetStartInfo(
             $"build \"{layout.ProjectPath}\" -nologo -v q -clp:NoSummary -c {configuration}",
             layout.RootDirectory);
@@ -53,6 +59,11 @@ static partial class PscpCli
         Task<string> output = process.StandardOutput.ReadToEndAsync();
         Task<string> error = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
+        if (process.ExitCode == 0)
+        {
+            await RecordFullBuildAsync(layout, configuration);
+        }
+
         return new ProcessResult(process.ExitCode, await output + await error);
     }
 

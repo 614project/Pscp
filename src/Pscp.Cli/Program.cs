@@ -243,6 +243,11 @@ static partial class PscpCli
         Directory.CreateDirectory(layout.RootDirectory);
         Directory.CreateDirectory(layout.SdkDirectory);
 
+        if (overwriteExisting)
+        {
+            ForgetDirectBuilds(layout);
+        }
+
         string gitIgnorePath = Path.Combine(layout.SdkDirectory, ".gitignore");
         if (overwriteExisting || !File.Exists(gitIgnorePath))
         {
@@ -439,7 +444,18 @@ static partial class PscpCli
                <Nullable>enable</Nullable>
                <AssemblyName>{{layout.AssemblyName}}</AssemblyName>
                <RootNamespace>{{DefaultNamespace}}</RootNamespace>
+               <ProvideCommandLineArgs>true</ProvideCommandLineArgs>
              </PropertyGroup>
+             <!-- The compiler command line, which `pscp run` and `pscp test` reuse while only Program.cs changes. -->
+             <Target Name="PscpRecordCompile" AfterTargets="CoreCompile" Condition="'@(CscCommandLineArgs)' != '' and '$(DesignTimeBuild)' != 'true'">
+               <ItemGroup>
+                 <PscpCompileRecord Include="$(RoslynTargetsPath)/bincore/csc.dll" />
+                 <PscpCompileRecord Include="@(IntermediateAssembly->'%(FullPath)')" />
+                 <PscpCompileRecord Include="$(TargetPath)" />
+                 <PscpCompileRecord Include="@(CscCommandLineArgs)" />
+               </ItemGroup>
+               <WriteLinesToFile File="obj/$(Configuration)/{{CompileRecordFileName}}" Lines="@(PscpCompileRecord)" Overwrite="true" />
+             </Target>
            </Project>
            """;
 

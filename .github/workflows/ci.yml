@@ -32,6 +32,22 @@ jobs:
       - name: VS Code extension smoke test
         run: node vscode/pscp-vscode/test/smoke.js
 
+  windows-cli:
+    name: CLI builds on Windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build
+        run: |
+          dotnet build src/Pscp.Cli -c Debug
+          dotnet build tests/Pscp.Transpiler.Tests -c Debug
+      - name: Tests of `pscp run` and `pscp test` builds
+        run: dotnet run --project tests/Pscp.Transpiler.Tests -c Debug --no-build -- cli
+
   installer:
     name: Build Windows installer project
     runs-on: windows-latest
