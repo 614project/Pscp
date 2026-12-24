@@ -2,6 +2,10 @@ namespace Pscp.Transpiler;
 
 // Templates of the generated runtime classes. They must stay within C# 10 and .NET 6 APIs. Members are pruned
 // by name (see CSharpEmitter.Runtime.cs), so every member starts on its own line at class level.
+//
+// `MethodImpl(512)` is AggressiveOptimization: the member is called so often that waiting for tiered compilation
+// (100 ms or more, during which .NET 7+ runs it unoptimized) costs more than the member itself. `MethodImpl(256)`
+// is AggressiveInlining. An attribute stays on the line of its member.
 internal sealed partial class CSharpEmitter
 {
     // Input (spec §17). Tokens are separated by spaces, tabs and line breaks. The cursor is either at the start
@@ -31,7 +35,7 @@ internal sealed partial class CSharpEmitter
 
             public long readLong() => ReadInteger();
 
-            public double readDouble() => double.Parse(ReadToken(), NumberStyles.Float, CultureInfo.InvariantCulture);
+            public double readDouble() => ParseDouble(ReadTokenBytes());
 
             public decimal readDecimal() => decimal.Parse(ReadToken(), NumberStyles.Number, CultureInfo.InvariantCulture);
 
@@ -41,10 +45,26 @@ internal sealed partial class CSharpEmitter
 
             public char readChar()
             {
+                if (_position < _length)
+                {
+                    byte next = _buffer[_position];
+                    if (next > ' ' && next < 0x80)
+                    {
+                        _position++;
+                        _lineStart = false;
+                        return (char)next;
+                    }
+                }
+
+                return ReadCharSlow();
+            }
+
+            private char ReadCharSlow()
+            {
                 int next = SkipSpaces();
-            #if DEBUG
+        #if DEBUG
                 if (next < 0) throw new EndOfStreamException("Input ended while reading a character.");
-            #endif
+        #endif
                 _lineStart = false;
                 if (next < 0x80)
                 {
@@ -255,20 +275,77 @@ internal sealed partial class CSharpEmitter
                 _text[length] = (byte)value;
             }
 
-            private string ReadToken()
+            private string ReadToken() => Encoding.UTF8.GetString(ReadTokenBytes());
+
+            // The bytes of the next token; valid until the next read.
+            [System.Runtime.CompilerServices.MethodImpl(512)] private ReadOnlySpan<byte> ReadTokenBytes()
             {
                 int next = SkipSpaces();
-            #if DEBUG
+        #if DEBUG
                 if (next < 0) throw new EndOfStreamException("Input ended while reading a token.");
-            #endif
+        #endif
+                _lineStart = false;
+                int start = _position;
+                int position = start;
+                byte[] buffer = _buffer;
+                int limit = _length;
+                while (position < limit && !IsSpace(buffer[position])) position++;
+                if (position < limit)
+                {
+                    _position = position;
+                    return new ReadOnlySpan<byte>(buffer, start, position - start);
+                }
+
                 int length = 0;
                 while ((next = Peek()) >= 0 && !IsSpace(next))
                 {
                     Append(length++, Read());
                 }
 
-                _lineStart = false;
-                return Encoding.UTF8.GetString(_text, 0, length);
+                return new ReadOnlySpan<byte>(_text, 0, length);
+            }
+
+            private static readonly double[] Powers = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
+
+            // Plain decimals with a mantissa below 2^53 and at most 22 fraction digits are exact operands, so one division is
+            // correctly rounded. Everything else uses the library parser.
+            [System.Runtime.CompilerServices.MethodImpl(512)] private static double ParseDouble(ReadOnlySpan<byte> token)
+            {
+                int i = 0;
+                bool negative = false;
+                if (token.Length > 0 && (token[0] == '-' || token[0] == '+'))
+                {
+                    negative = token[0] == '-';
+                    i = 1;
+                }
+
+                ulong mantissa = 0;
+                int digits = 0;
+                int fraction = -1;
+                for (; i < token.Length; i++)
+                {
+                    uint digit = (uint)(token[i] - '0');
+                    if (digit <= 9)
+                    {
+                        mantissa = mantissa * 10 + digit;
+                        digits++;
+                        if (fraction >= 0) fraction++;
+                    }
+                    else if (token[i] == '.' && fraction < 0)
+                    {
+                        fraction = 0;
+                    }
+                    else
+                    {
+                        digits = 99;
+                        break;
+                    }
+                }
+
+                if (digits == 0 || digits > 19 || mantissa > (1UL << 53)) return double.Parse(Encoding.UTF8.GetString(token), NumberStyles.Float, CultureInfo.InvariantCulture);
+                double value = mantissa;
+                if (fraction > 0) value /= Powers[fraction];
+                return negative ? -value : value;
             }
 
             private string ReadRestOfLineCore()
@@ -304,12 +381,44 @@ internal sealed partial class CSharpEmitter
                 return decoded > 0 ? chars[0] : '�';
             }
 
-            private long ReadInteger()
+            [System.Runtime.CompilerServices.MethodImpl(512)] private long ReadInteger()
+            {
+        #if !DEBUG
+                // Fast path: the token and the byte that ends it are in the buffer. Debug builds check each token instead.
+                byte[] buffer = _buffer;
+                int position = _position;
+                int length = _length;
+                while (position < length && (buffer[position] == ' ' || (uint)(buffer[position] - 9) <= 4)) position++;
+                if (position < length)
+                {
+                    int ch = buffer[position];
+                    bool minus = ch == '-';
+                    if (minus || ch == '+') position++;
+                    long result = 0;
+                    while ((uint)position < (uint)buffer.Length && position < length)
+                    {
+                        uint digit = (uint)(buffer[position] - '0');
+                        if (digit > 9)
+                        {
+                            _position = position;
+                            _lineStart = false;
+                            return minus ? unchecked(-result) : result;
+                        }
+
+                        result = unchecked(result * 10 + digit);
+                        position++;
+                    }
+                }
+        #endif
+                return ReadIntegerSlow();
+            }
+
+            private long ReadIntegerSlow()
             {
                 int next = SkipSpaces();
-            #if DEBUG
+        #if DEBUG
                 if (next < 0) throw new EndOfStreamException("Input ended while reading an integer.");
-            #endif
+        #endif
                 bool negative = false;
                 if (next is '+' or '-')
                 {
@@ -318,26 +427,25 @@ internal sealed partial class CSharpEmitter
                 }
 
                 ulong value = 0;
-            #if DEBUG
+        #if DEBUG
                 bool hasDigits = false;
                 bool overflow = false;
-            #endif
+        #endif
                 while ((next = Peek()) >= '0' && next <= '9')
                 {
                     Read();
-            #if DEBUG
+        #if DEBUG
                     hasDigits = true;
-                    // `value * 10 + digit` exceeds ulong exactly when this holds.
                     overflow |= value > 1844674407370955161UL || (value == 1844674407370955161UL && next > '5');
-            #endif
+        #endif
                     value = unchecked(value * 10 + (ulong)(next - '0'));
                 }
 
                 _lineStart = false;
-            #if DEBUG
+        #if DEBUG
                 if (!hasDigits || (next >= 0 && !IsSpace(next))) throw new FormatException("The input token is not an integer.");
                 if (overflow || value > (negative ? 9223372036854775808UL : 9223372036854775807UL)) throw new OverflowException("The input value is out of range for long.");
-            #endif
+        #endif
                 return negative ? unchecked(-(long)value) : unchecked((long)value);
             }
 
@@ -354,6 +462,183 @@ internal sealed partial class CSharpEmitter
         }
         """;
 
+    // The output buffer behind `stdout` and `Console.Out`: a TextWriter that encodes into bytes directly. Text is
+    // UTF-8 without a BOM; like StreamWriter, it joins a surrogate pair that arrives in two writes and replaces an
+    // unpaired surrogate.
+    private const string WriterTemplate =
+        """
+        public sealed class __PscpWriter : TextWriter
+        {
+            private readonly Stream _stream = Console.OpenStandardOutput();
+            private readonly byte[] _buffer = new byte[1 << 16];
+            private int _count;
+            private char _high;
+
+            public __PscpWriter() { CoreNewLine = new[] { '\n' }; }
+
+            public override Encoding Encoding => new UTF8Encoding(false);
+
+            private void Drain()
+            {
+                _stream.Write(_buffer, 0, _count);
+                _count = 0;
+            }
+
+            public override void Flush()
+            {
+                if (_high != 0) FlushSurrogate();
+                Drain();
+                _stream.Flush();
+            }
+
+            public override void Write(char value)
+            {
+                if (value < 0x80 && _high == 0)
+                {
+                    if (_count == _buffer.Length) Drain();
+                    _buffer[_count++] = (byte)value;
+                    return;
+                }
+
+                WriteWide(value);
+            }
+
+            private void WriteWide(char value)
+            {
+                if (_high != 0 && char.IsLowSurrogate(value))
+                {
+                    ReadOnlySpan<char> pair = stackalloc char[2] { _high, value };
+                    _high = '\0';
+                    Encode(pair);
+                    return;
+                }
+
+                if (_high != 0) FlushSurrogate();
+                if (char.IsHighSurrogate(value))
+                {
+                    _high = value;
+                    return;
+                }
+
+                ReadOnlySpan<char> single = stackalloc char[1] { value };
+                Encode(single);
+            }
+
+            // The high surrogate of the last write was not followed by a low one.
+            private void FlushSurrogate()
+            {
+                ReadOnlySpan<char> single = stackalloc char[1] { _high };
+                _high = '\0';
+                Encode(single);
+            }
+
+            // ASCII is copied; the rest of a text goes through the encoder in parts that fit the buffer.
+            [System.Runtime.CompilerServices.MethodImpl(512)] private void Encode(ReadOnlySpan<char> text)
+            {
+                if (text.Length <= 64)
+                {
+                    if (_buffer.Length - _count < 64) Drain();
+                    byte[] buffer = _buffer;
+                    int count = _count;
+                    int i = 0;
+                    for (; i < text.Length; i++)
+                    {
+                        char ch = text[i];
+                        if (ch >= 0x80) break;
+                        buffer[count + i] = (byte)ch;
+                    }
+
+                    _count = count + i;
+                    if (i == text.Length) return;
+                    text = text.Slice(i);
+                }
+
+                while (text.Length > 0)
+                {
+                    int size = Math.Min(text.Length, 8192);
+                    if (size < text.Length && char.IsHighSurrogate(text[size - 1])) size--;
+                    if (_buffer.Length - _count < size * 3) Drain();
+                    _count += Encoding.UTF8.GetBytes(text.Slice(0, size), new Span<byte>(_buffer, _count, _buffer.Length - _count));
+                    text = text.Slice(size);
+                }
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(512)] public override void Write(ReadOnlySpan<char> text)
+            {
+                if (text.Length == 0) return;
+                if (_high != 0)
+                {
+                    WriteWide(text[0]);
+                    text = text.Slice(1);
+                    if (text.Length == 0) return;
+                }
+
+                if (char.IsHighSurrogate(text[text.Length - 1]))
+                {
+                    Encode(text.Slice(0, text.Length - 1));
+                    _high = text[text.Length - 1];
+                    return;
+                }
+
+                Encode(text);
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(512)] public override void Write(string? value) => Write(value.AsSpan());
+            public override void Write(char[]? value) => Write(new ReadOnlySpan<char>(value));
+            public override void Write(char[] value, int index, int count) => Write(new ReadOnlySpan<char>(value, index, count));
+
+            [System.Runtime.CompilerServices.MethodImpl(512)] public void WriteDouble(double value)
+            {
+                if (_high != 0) FlushSurrogate();
+                if (_buffer.Length - _count < 32) Drain();
+                if (value != 0 && Math.Abs(value) <= double.MaxValue)
+                {
+                    Span<byte> target = new Span<byte>(_buffer, _count, 32);
+                    if (System.Buffers.Text.Utf8Formatter.TryFormat(value, target, out int written) && target.Slice(0, written).IndexOf((byte)'E') < 0)
+                    {
+                        _count += written;
+                        return;
+                    }
+                }
+
+                Write(__PscpRender.formatDouble(value));
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(512)] public void WriteLong(long value)
+            {
+                if (_high != 0) FlushSurrogate();
+                if (_buffer.Length - _count < 20) Drain();
+                byte[] buffer = _buffer;
+                ulong rest = unchecked((ulong)value);
+                if (value < 0)
+                {
+                    buffer[_count++] = (byte)'-';
+                    rest = unchecked(0UL - rest);
+                }
+
+                int length = 1;
+                for (ulong probe = rest; probe >= 10; probe /= 10) length++;
+                int position = _count + length;
+                _count = position;
+                while (rest > uint.MaxValue)
+                {
+                    ulong next = rest / 10;
+                    buffer[--position] = (byte)('0' + (int)(rest - next * 10));
+                    rest = next;
+                }
+
+                uint small = (uint)rest;
+                do
+                {
+                    uint next = small / 10;
+                    buffer[--position] = (byte)('0' + (small - next * 10));
+                    small = next;
+                }
+                while (small != 0);
+            }
+        }
+        """;
+
     // Output (spec §18). Everything is written to one buffer that `Console.Out` shares; lines end with `\n`.
     // The emitter picks the overload from the static type (§18.5) and keeps only the overloads it used;
     // `writeValue` / `writelnValue` render values of any other type at run time.
@@ -361,7 +646,7 @@ internal sealed partial class CSharpEmitter
         """
         public sealed class __PscpStdout
         {
-            private readonly StreamWriter _writer = new(Console.OpenStandardOutput(), new UTF8Encoding(false), 1 << 16) { AutoFlush = false, NewLine = "\n" };
+            private readonly __PscpWriter _writer = new();
 
             public __PscpStdout() => Console.SetOut(_writer);
 
@@ -369,7 +654,7 @@ internal sealed partial class CSharpEmitter
 
             public void write(int value) => __PscpRender.writeInt(_writer, value);
             public void write(long value) => __PscpRender.writeLong(_writer, value);
-            public void write(double value) => _writer.Write(__PscpRender.formatDouble(value));
+            public void write(double value) => _writer.WriteDouble(value);
             public void write(float value) => _writer.Write(__PscpRender.formatFloat(value));
             public void write(decimal value) => _writer.Write(value.ToString(CultureInfo.InvariantCulture));
             public void write(bool value) => _writer.Write(value ? "true" : "false");
@@ -381,10 +666,15 @@ internal sealed partial class CSharpEmitter
             public void write(string[] values) => _writer.Write(string.Join(' ', values));
             public void writeValue<T>(T value) => __PscpRender.write(_writer, value);
 
+            public void writeValue<T1, T2>((T1, T2) value) => __PscpRender.write(_writer, value);
+            public void writeValue<T1, T2, T3>((T1, T2, T3) value) => __PscpRender.write(_writer, value);
+            public void writeValue<T>(T[] value) => __PscpRender.write(_writer, value);
+            public void writeValue<T>(List<T> value) => __PscpRender.write(_writer, value);
+
             public void writeln() => _writer.Write('\n');
             public void writeln(int value) { __PscpRender.writeInt(_writer, value); _writer.Write('\n'); }
             public void writeln(long value) { __PscpRender.writeLong(_writer, value); _writer.Write('\n'); }
-            public void writeln(double value) { _writer.Write(__PscpRender.formatDouble(value)); _writer.Write('\n'); }
+            public void writeln(double value) { _writer.WriteDouble(value); _writer.Write('\n'); }
             public void writeln(float value) { _writer.Write(__PscpRender.formatFloat(value)); _writer.Write('\n'); }
             public void writeln(decimal value) { _writer.Write(value.ToString(CultureInfo.InvariantCulture)); _writer.Write('\n'); }
             public void writeln(bool value) { _writer.Write(value ? "true" : "false"); _writer.Write('\n'); }
@@ -395,6 +685,11 @@ internal sealed partial class CSharpEmitter
             public void writeln(long[] values) { __PscpRender.writeLongs(_writer, values); _writer.Write('\n'); }
             public void writeln(string[] values) { _writer.Write(string.Join(' ', values)); _writer.Write('\n'); }
             public void writelnValue<T>(T value) { __PscpRender.write(_writer, value); _writer.Write('\n'); }
+
+            public void writelnValue<T1, T2>((T1, T2) value) { __PscpRender.write(_writer, value); _writer.Write('\n'); }
+            public void writelnValue<T1, T2, T3>((T1, T2, T3) value) { __PscpRender.write(_writer, value); _writer.Write('\n'); }
+            public void writelnValue<T>(T[] value) { __PscpRender.write(_writer, value); _writer.Write('\n'); }
+            public void writelnValue<T>(List<T> value) { __PscpRender.write(_writer, value); _writer.Write('\n'); }
 
             public void lines<T>(IEnumerable<T> values)
             {
@@ -461,20 +756,72 @@ internal sealed partial class CSharpEmitter
                 return text[0];
             }
 
-            public static void write<T>(TextWriter writer, T value) => WriteObject(writer, value);
-
-            public static void writeInt(TextWriter writer, int value)
+            [System.Runtime.CompilerServices.MethodImpl(256)] public static void write<T>(TextWriter writer, T value)
             {
-                Span<char> buffer = stackalloc char[11];
-                value.TryFormat(buffer, out int written, default, CultureInfo.InvariantCulture);
-                writer.Write(buffer.Slice(0, written));
+                if (typeof(T) == typeof(int)) writeInt(writer, (int)(object)value!);
+                else if (typeof(T) == typeof(long)) writeLong(writer, (long)(object)value!);
+                else if (typeof(T) == typeof(char)) writer.Write((char)(object)value!);
+                else if (typeof(T) == typeof(double)) writeDouble(writer, (double)(object)value!);
+                else if (typeof(T) == typeof(bool)) writer.Write((bool)(object)value! ? "true" : "false");
+                else WriteObject(writer, value);
             }
 
-            public static void writeLong(TextWriter writer, long value)
+            public static void write<T1, T2>(TextWriter writer, (T1, T2) value)
             {
-                Span<char> buffer = stackalloc char[20];
-                value.TryFormat(buffer, out int written, default, CultureInfo.InvariantCulture);
-                writer.Write(buffer.Slice(0, written));
+                write(writer, value.Item1);
+                writer.Write(' ');
+                write(writer, value.Item2);
+            }
+
+            public static void write<T1, T2, T3>(TextWriter writer, (T1, T2, T3) value)
+            {
+                write(writer, value.Item1);
+                writer.Write(' ');
+                write(writer, value.Item2);
+                writer.Write(' ');
+                write(writer, value.Item3);
+            }
+
+            public static void write<T>(TextWriter writer, T[] values)
+            {
+                if (values is null) return;
+                // An array variable may hold an array of a derived element type, which decides the separator.
+                WriteItems(writer, new ReadOnlySpan<T>(values), typeof(T).IsValueType ? Separator<T>.Kind : ElementKind(values.GetType()));
+            }
+
+            public static void write<T>(TextWriter writer, List<T> values) => WriteItems(writer, (ReadOnlySpan<T>)System.Runtime.InteropServices.CollectionsMarshal.AsSpan(values), Separator<T>.Kind);
+
+            [System.Runtime.CompilerServices.MethodImpl(512)] private static void WriteItems<T>(TextWriter writer, ReadOnlySpan<T> values, int kind)
+            {
+                for (int i = 0; i < values.Length; i++)
+                {
+                    if (i > 0 && kind != 1) writer.Write(kind == 2 ? '\n' : ' ');
+                    write(writer, values[i]);
+                }
+            }
+
+            private static class Separator<T> { public static readonly int Kind = ElementKind(typeof(T[])); }
+
+            [System.Runtime.CompilerServices.MethodImpl(256)] public static void writeInt(TextWriter writer, int value)
+            {
+                if (writer is __PscpWriter direct)
+                {
+                    direct.WriteLong(value);
+                    return;
+                }
+
+                writer.Write(value.ToString(CultureInfo.InvariantCulture));
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(256)] public static void writeLong(TextWriter writer, long value)
+            {
+                if (writer is __PscpWriter direct)
+                {
+                    direct.WriteLong(value);
+                    return;
+                }
+
+                writer.Write(value.ToString(CultureInfo.InvariantCulture));
             }
 
             public static void writeInts(TextWriter writer, int[] values)
@@ -493,6 +840,12 @@ internal sealed partial class CSharpEmitter
                     if (i > 0) writer.Write(' ');
                     writeLong(writer, values[i]);
                 }
+            }
+
+            public static void writeDouble(TextWriter writer, double value)
+            {
+                if (writer is __PscpWriter direct) direct.WriteDouble(value);
+                else writer.Write(formatDouble(value));
             }
 
             public static string formatDouble(double value)
@@ -774,6 +1127,7 @@ internal sealed partial class CSharpEmitter
                 long reduced = value % modulus;
                 if (reduced < 0) reduced += modulus;
                 ulong baseValue = (ulong)reduced;
+                if (m > uint.MaxValue && (m & 1) != 0) return (long)PowMontgomery(baseValue, exponent, m);
                 ulong result = 1 % m;
                 while (exponent > 0)
                 {
@@ -783,6 +1137,34 @@ internal sealed partial class CSharpEmitter
                 }
 
                 return (long)result;
+            }
+
+            // Montgomery multiplication for odd moduli: a product needs no 128-bit division.
+            [System.Runtime.CompilerServices.MethodImpl(512)] private static ulong PowMontgomery(ulong value, long exponent, ulong m)
+            {
+                ulong inverse = m;
+                for (int i = 0; i < 5; i++) inverse *= 2 - m * inverse;
+                ulong one = (ulong.MaxValue % m + 1) % m;
+                ulong square = one;
+                for (int i = 0; i < 64; i++) square = square >= m - square ? square - (m - square) : square + square;
+                ulong x = Reduce(value, square, m, inverse);
+                ulong result = one;
+                while (exponent > 0)
+                {
+                    if ((exponent & 1) != 0) result = Reduce(result, x, m, inverse);
+                    exponent >>= 1;
+                    if (exponent > 0) x = Reduce(x, x, m, inverse);
+                }
+
+                return Reduce(result, 1, m, inverse);
+            }
+
+            // left * right / 2^64 mod m
+            private static ulong Reduce(ulong left, ulong right, ulong m, ulong inverse)
+            {
+                ulong high = Math.BigMul(left, right, out ulong low);
+                ulong borrow = Math.BigMul(low * inverse, m, out _);
+                return high >= borrow ? high - borrow : high - borrow + m;
             }
 
             private static ulong MulMod(ulong left, ulong right, ulong modulus)
@@ -895,6 +1277,13 @@ internal sealed partial class CSharpEmitter
 
             public static TResult[] map<T, TResult>(this IEnumerable<T> source, Func<T, TResult> selector)
             {
+                if (source is T[] array)
+                {
+                    TResult[] mapped = new TResult[array.Length];
+                    for (int i = 0; i < array.Length; i++) mapped[i] = selector(array[i]);
+                    return mapped;
+                }
+
                 List<TResult> result = new();
                 foreach (T item in source) result.Add(selector(item));
                 return result.ToArray();
@@ -903,6 +1292,17 @@ internal sealed partial class CSharpEmitter
             public static T[] filter<T>(this IEnumerable<T> source, Func<T, bool> predicate)
             {
                 List<T> result = new();
+                if (source is T[] array)
+                {
+                    for (int i = 0; i < array.Length; i++)
+                    {
+                        T item = array[i];
+                        if (predicate(item)) result.Add(item);
+                    }
+
+                    return result.ToArray();
+                }
+
                 foreach (T item in source)
                 {
                     if (predicate(item)) result.Add(item);
@@ -914,6 +1314,12 @@ internal sealed partial class CSharpEmitter
             public static TState fold<T, TState>(this IEnumerable<T> source, TState seed, Func<TState, T, TState> folder)
             {
                 TState state = seed;
+                if (source is T[] array)
+                {
+                    for (int i = 0; i < array.Length; i++) state = folder(state, array[i]);
+                    return state;
+                }
+
                 foreach (T item in source) state = folder(state, item);
                 return state;
             }
@@ -1009,6 +1415,10 @@ internal sealed partial class CSharpEmitter
             }
 
             public static T min<T>(T left, T right) => __PscpOrder<T>.Asc.Compare(right, left) < 0 ? right : left;
+            public static long min(long left, long right) => Math.Min(left, right);
+            public static long max(long left, long right) => Math.Max(left, right);
+            public static double min(double left, double right) => right < left || (double.IsNaN(right) && !double.IsNaN(left)) ? right : left;
+            public static double max(double left, double right) => right > left || (double.IsNaN(left) && !double.IsNaN(right)) ? right : left;
             public static T max<T>(T left, T right) => __PscpOrder<T>.Asc.Compare(right, left) > 0 ? right : left;
 
             public static T min<T>(this IEnumerable<T> source)
@@ -1190,77 +1600,163 @@ internal sealed partial class CSharpEmitter
             public static T[] sort<T>(this IEnumerable<T> source)
             {
                 T[] items = source.ToArray();
-                if (typeof(T) == typeof(int) || typeof(T) == typeof(long) || typeof(T) == typeof(char) || typeof(T) == typeof(bool)
-                    || typeof(T) == typeof(short) || typeof(T) == typeof(byte) || typeof(T) == typeof(uint) || typeof(T) == typeof(ulong))
-                {
-                    Array.Sort(items);
-                    return items;
-                }
-
-                return sortStable(items, __PscpOrder<T>.Asc);
+                if (IgnoresOrderOfEqual(items)) Array.Sort(items);
+                else MergeSort(items, __PscpOrder<T>.Asc.Compare);
+                return items;
             }
 
             public static T[] sortBy<T, TKey>(this IEnumerable<T> source, Func<T, TKey> selector)
             {
                 T[] items = source.ToArray();
-                TKey[] keys = new TKey[items.Length];
-                for (int i = 0; i < items.Length; i++) keys[i] = selector(items[i]);
-                IComparer<TKey> comparer = __PscpOrder<TKey>.Asc;
                 int[] order = new int[items.Length];
-                for (int i = 0; i < order.Length; i++) order[i] = i;
-                Array.Sort(order, (left, right) =>
+                if (typeof(TKey) == typeof(int))
                 {
-                    int compared = comparer.Compare(keys[left], keys[right]);
-                    return compared != 0 ? compared : left.CompareTo(right);
-                });
+                    // The key and the position in one integer: equal keys keep their order.
+                    ulong[] packed = new ulong[items.Length];
+                    for (int i = 0; i < items.Length; i++) packed[i] = ((ulong)((uint)(int)(object)selector(items[i])! ^ 0x80000000u) << 32) | (uint)i;
+                    Array.Sort(packed);
+                    for (int i = 0; i < order.Length; i++) order[i] = unchecked((int)(uint)packed[i]);
+                }
+                else
+                {
+                    TKey[] keys = new TKey[items.Length];
+                    for (int i = 0; i < items.Length; i++) keys[i] = selector(items[i]);
+                    for (int i = 0; i < order.Length; i++) order[i] = i;
+                    if (typeof(TKey).IsPrimitive)
+                    {
+                        Array.Sort(keys, order);
+                        // Positions of equal keys go back to ascending order.
+                        for (int start = 0, end; start < keys.Length; start = end)
+                        {
+                            end = start + 1;
+                            while (end < keys.Length && Comparer<TKey>.Default.Compare(keys[start], keys[end]) == 0) end++;
+                            if (end - start > 1) Array.Sort(order, start, end - start);
+                        }
+                    }
+                    else
+                    {
+                        IComparer<TKey> comparer = __PscpOrder<TKey>.Asc;
+                        MergeSort(order, (left, right) => comparer.Compare(keys[left], keys[right]));
+                    }
+                }
+
                 T[] result = new T[items.Length];
                 for (int i = 0; i < order.Length; i++) result[i] = items[order[i]];
                 return result;
             }
 
-            public static T[] sortWith<T>(this IEnumerable<T> source, Func<T, T, int> comparer) => sortStable(source.ToArray(), Comparer<T>.Create((left, right) => comparer(left, right)));
-            public static T[] sortWith<T>(this IEnumerable<T> source, IComparer<T> comparer) => sortStable(source.ToArray(), comparer);
-
-            private static T[] sortStable<T>(T[] items, IComparer<T> comparer)
+            public static T[] sortWith<T>(this IEnumerable<T> source, Func<T, T, int> comparer)
             {
-                int[] order = new int[items.Length];
-                for (int i = 0; i < order.Length; i++) order[i] = i;
-                Array.Sort(order, (left, right) =>
-                {
-                    int compared = comparer.Compare(items[left], items[right]);
-                    return compared != 0 ? compared : left.CompareTo(right);
-                });
-                T[] result = new T[items.Length];
-                for (int i = 0; i < order.Length; i++) result[i] = items[order[i]];
-                return result;
+                T[] items = source.ToArray();
+                MergeSort(items, comparer);
+                return items;
             }
 
+            public static T[] sortWith<T>(this IEnumerable<T> source, IComparer<T> comparer)
+            {
+                T[] items = source.ToArray();
+                bool descending = ReferenceEquals(comparer, __PscpOrder<T>.Desc);
+                if ((descending || ReferenceEquals(comparer, __PscpOrder<T>.Asc)) && IgnoresOrderOfEqual(items))
+                {
+                    Array.Sort(items);
+                    if (descending) Array.Reverse(items);
+                    return items;
+                }
+
+                MergeSort(items, comparer.Compare);
+                return items;
+            }
+
+            // Whether an unstable sort gives the same result: `0.0` and `-0.0` are the only equal doubles that differ.
+            private static bool IgnoresOrderOfEqual<T>(T[] items)
+                => __PscpOrder<T>.EqualIsSame || (items is double[] numbers && !Array.Exists(numbers, static number => number == 0 && double.IsNegative(number)));
+
+            // Stable: insertion-sorted runs of 16, then bottom-up merging with one buffer.
+            [System.Runtime.CompilerServices.MethodImpl(512)] private static void MergeSort<T>(T[] items, Func<T, T, int> compare)
+            {
+                int count = items.Length;
+                for (int start = 0; start < count; start += 16)
+                {
+                    int end = Math.Min(start + 16, count);
+                    for (int i = start + 1; i < end; i++)
+                    {
+                        T item = items[i];
+                        int slot = i - 1;
+                        while (slot >= start && compare(items[slot], item) > 0)
+                        {
+                            items[slot + 1] = items[slot];
+                            slot--;
+                        }
+
+                        items[slot + 1] = item;
+                    }
+                }
+
+                if (count <= 16) return;
+                T[] from = items;
+                T[] to = new T[count];
+                for (long width = 16; width < count; width *= 2)
+                {
+                    for (long start = 0; start < count; start += 2 * width)
+                    {
+                        int left = (int)start;
+                        int middle = (int)Math.Min(start + width, count);
+                        int end = (int)Math.Min(start + 2 * width, count);
+                        int right = middle;
+                        if (right >= end || compare(from[middle - 1], from[middle]) <= 0)
+                        {
+                            Array.Copy(from, left, to, left, end - left);
+                            continue;
+                        }
+
+                        for (int slot = left; slot < end; slot++)
+                        {
+                            if (right >= end || (left < middle && compare(from[left], from[right]) <= 0)) to[slot] = from[left++];
+                            else to[slot] = from[right++];
+                        }
+                    }
+
+                    (from, to) = (to, from);
+                }
+
+                if (!ReferenceEquals(from, items)) Array.Copy(from, items, count);
+            }
+
+            public static int lowerBound<T>(this T[] source, T value) => Bound(new ReadOnlySpan<T>(source), value, 0);
+            public static int lowerBound<T>(this List<T> source, T value) => Bound((ReadOnlySpan<T>)System.Runtime.InteropServices.CollectionsMarshal.AsSpan(source), value, 0);
             public static int lowerBound<T>(this IReadOnlyList<T> source, T value) => lowerBound(source, value, __PscpOrder<T>.Asc);
+            public static int lowerBound<T>(this IReadOnlyList<T> source, T value, IComparer<T> comparer) => Bound(source, value, comparer, 0);
+            public static int upperBound<T>(this T[] source, T value) => Bound(new ReadOnlySpan<T>(source), value, 1);
+            public static int upperBound<T>(this List<T> source, T value) => Bound((ReadOnlySpan<T>)System.Runtime.InteropServices.CollectionsMarshal.AsSpan(source), value, 1);
+            public static int upperBound<T>(this IReadOnlyList<T> source, T value) => upperBound(source, value, __PscpOrder<T>.Asc);
+            public static int upperBound<T>(this IReadOnlyList<T> source, T value, IComparer<T> comparer) => Bound(source, value, comparer, 1);
 
-            public static int lowerBound<T>(this IReadOnlyList<T> source, T value, IComparer<T> comparer)
+            // The first position whose element compares to `value` as `limit` or more: 0 finds >=, 1 finds >.
+            [System.Runtime.CompilerServices.MethodImpl(512)] private static int Bound<T>(ReadOnlySpan<T> source, T value, int limit)
             {
+                // The JIT resolves `Comparer<T>.Default` of a value type; other orders go through the comparer object.
+                IComparer<T>? comparer = typeof(T).IsPrimitive ? null : __PscpOrder<T>.Asc;
                 int low = 0;
-                int high = source.Count;
+                int high = source.Length;
                 while (low < high)
                 {
                     int middle = low + ((high - low) >> 1);
-                    if (comparer.Compare(source[middle], value) < 0) low = middle + 1;
+                    int compared = comparer is null ? Comparer<T>.Default.Compare(source[middle], value) : comparer.Compare(source[middle], value);
+                    if (compared < limit) low = middle + 1;
                     else high = middle;
                 }
 
                 return low;
             }
 
-            public static int upperBound<T>(this IReadOnlyList<T> source, T value) => upperBound(source, value, __PscpOrder<T>.Asc);
-
-            public static int upperBound<T>(this IReadOnlyList<T> source, T value, IComparer<T> comparer)
+            private static int Bound<T>(IReadOnlyList<T> source, T value, IComparer<T> comparer, int limit)
             {
                 int low = 0;
                 int high = source.Count;
                 while (low < high)
                 {
                     int middle = low + ((high - low) >> 1);
-                    if (comparer.Compare(source[middle], value) <= 0) low = middle + 1;
+                    if (comparer.Compare(source[middle], value) < limit) low = middle + 1;
                     else high = middle;
                 }
 

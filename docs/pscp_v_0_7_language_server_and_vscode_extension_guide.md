@@ -1412,6 +1412,7 @@ TextMate 문법은 서버가 준비되기 전, 그리고 semantic 강조를 끈 
 | `PSCP2504` | 오류 | known DS에 후위 `++`/`--` | §13.5, §26.2 | |
 | `PSCP2505` | 경고 | 결과를 쓰지 않는 collection helper 호출 | §24.4 | 제자리 정렬 / 재대입 |
 | `PSCP2506` | 경고 | 비교자 없이 만든 문자열 key 정렬 구조, 비교자 없는 문자열 배열/리스트 정렬 | §25.4 | `string.asc` 넘기기 |
+| `PSCP2507` | 오류 | 조건 함수 없는 `all`, `find`, `findIndex`, `findLastIndex` | §24.3 | |
 
 ### B.7 타입과 멤버, 폐기, 이행
 

@@ -1535,6 +1535,12 @@ internal sealed partial class PscpAnalyzer
         if (tokens[index].Kind == TokenKind.CloseBracket)
         {
             int open = FindMatchingBackward(tokens, index, TokenKind.OpenBracket, TokenKind.CloseBracket, 0);
+            if (open < 0)
+            {
+                // An unmatched `]`: there is no receiver expression to type.
+                return dotIndex;
+            }
+
             int? beforeOpen = PreviousNonTrivia(tokens, open - 1);
             return beforeOpen is int before && IsIdentifier(tokens, before) ? before : open;
         }

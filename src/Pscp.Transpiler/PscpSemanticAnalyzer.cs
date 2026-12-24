@@ -2213,6 +2213,16 @@ internal static class PscpSemanticAnalyzer
                 }
             }
 
+            // These helpers have no form without a predicate (spec §24.3): `all (xs -> x do p x)` would accept
+            // every element whatever `p` returns.
+            if (name is "all" or "find" or "findIndex" or "findLastIndex" && call.Arguments.Count + (receiver is null ? 0 : 1) < 2)
+            {
+                Error(
+                    DiagnosticCodes.MissingPredicate,
+                    $"`{name}` needs a predicate: `xs.{name}(x => ...)`.",
+                    _spans.Get(call));
+            }
+
             if (name == "groupCount")
             {
                 Warning(DiagnosticCodes.Deprecated, "`groupCount()` is deprecated and will be removed in v0.8. Use `freq()`.", _spans.Get(call.Callee));

@@ -12,16 +12,35 @@ internal sealed record TestCase(string Name, string Source, string Input, string
 
     // Compare like `pscp test` (guide §14.5): trailing spaces of a line and trailing blank lines are ignored.
     public bool CompareAsSample { get; init; }
+
+    // The program tests a check that only Debug builds make (spec §29.2).
+    public bool DebugOnly { get; init; }
 }
 
 internal static class Program
 {
-    public static Task<int> Main()
-        => TestRunner.RunAsync();
+    // `cli` runs only the tests of `pscp run` / `pscp test` builds, which also run on Windows in CI.
+    public static Task<int> Main(string[] args)
+        => args is ["cli"] ? TestRunner.RunCliAsync() : TestRunner.RunAsync();
 }
 
-internal static class TestRunner
+internal static partial class TestRunner
 {
+    public static async Task<int> RunCliAsync()
+    {
+        string workspaceRoot = FindWorkspaceRoot();
+        List<string> failures = [];
+        await CliDirectBuildTests.VerifyAsync(workspaceRoot, Path.Combine(workspaceRoot, ".generated-tests"), failures);
+        foreach (string failure in failures)
+        {
+            Console.Error.WriteLine(new string('-', 80));
+            Console.Error.WriteLine(failure);
+        }
+
+        Console.WriteLine(failures.Count == 0 ? "All CLI build tests passed." : $"{failures.Count} CLI build tests failed.");
+        return failures.Count == 0 ? 0 : 1;
+    }
+
     public static async Task<int> RunAsync()
     {
         string workspaceRoot = FindWorkspaceRoot();
@@ -1325,6 +1344,7 @@ internal static class TestRunner
         List<Func<Task<string?>>> runs = [];
         testCases.AddRange(LoadConformanceCases(workspaceRoot));
         testCases.AddRange(NestingAndHelperCacheTests.RuntimeCases);
+        testCases.AddRange(GeneratedCodeTests.Cases);
 
         string allCasesDirectory = Path.Combine(generatedRoot, "AllTestCases");
         if (Directory.Exists(allCasesDirectory))
@@ -1397,38 +1417,43 @@ internal static class TestRunner
             string projectPath = Path.Combine(allCasesDirectory, "AllTestCases.csproj");
             await File.WriteAllTextAsync(projectPath, projectFile, Encoding.UTF8);
 
-            ProcessResult buildResult = await RunDotnetAsync(
-                $"build \"{projectPath}\" -nologo -v q -clp:NoSummary",
-                allCasesDirectory,
-                string.Empty);
+            // Release builds take fast paths that Debug builds replace with checks, so every case runs in both.
+            foreach (string configuration in new[] { "Debug", "Release" })
+            {
+                ProcessResult buildResult = await RunDotnetAsync(
+                    $"build \"{projectPath}\" -c {configuration} -nologo -v q -clp:NoSummary",
+                    allCasesDirectory,
+                    string.Empty);
 
-            if (buildResult.ExitCode != 0)
-            {
-                failures.Add($"AllTestCases: generated C# failed to compile\n{buildResult.StdOut}\n{buildResult.StdErr}");
-            }
-            else
-            {
-                string assemblyPath = Path.Combine(allCasesDirectory, "bin", "Debug", "net10.0", "AllTestCases.dll");
-                foreach ((TestCase testCase, string safeName, string csharpCode) in compiledCases)
+                if (buildResult.ExitCode != 0)
                 {
-                    runs.Add(async () =>
+                    failures.Add($"AllTestCases ({configuration}): generated C# failed to compile\n{buildResult.StdOut}\n{buildResult.StdErr}");
+                }
+                else
+                {
+                    string assemblyPath = Path.Combine(allCasesDirectory, "bin", configuration, "net10.0", "AllTestCases.dll");
+                    foreach ((TestCase testCase, string safeName, string csharpCode) in compiledCases)
                     {
-                        ProcessResult runResult = await RunDotnetAsync(
-                            $"\"{assemblyPath}\" \"{safeName}\"",
-                            allCasesDirectory,
-                            testCase.Input);
-
-                        if (runResult.ExitCode != 0)
+                        if (testCase.DebugOnly && configuration != "Debug") continue;
+                        runs.Add(async () =>
                         {
-                            return $"{testCase.Name}: generated program failed\nSTDOUT:\n{runResult.StdOut}\nSTDERR:\n{runResult.StdErr}\nGenerated:\n{csharpCode}";
-                        }
+                            ProcessResult runResult = await RunDotnetAsync(
+                                $"\"{assemblyPath}\" \"{safeName}\"",
+                                allCasesDirectory,
+                                testCase.Input);
 
-                        string actual = testCase.CompareAsSample ? NormalizeSampleOutput(runResult.StdOut) : NormalizeOutput(runResult.StdOut);
-                        string expected = testCase.CompareAsSample ? NormalizeSampleOutput(testCase.ExpectedOutput) : NormalizeOutput(testCase.ExpectedOutput);
-                        return string.Equals(actual, expected, StringComparison.Ordinal)
-                            ? null
-                            : $"{testCase.Name}: output mismatch\nExpected: {Escape(expected)}\nActual:   {Escape(actual)}\nGenerated:\n{csharpCode}";
-                    });
+                            if (runResult.ExitCode != 0)
+                            {
+                                return $"{testCase.Name} ({configuration}): generated program failed\nSTDOUT:\n{runResult.StdOut}\nSTDERR:\n{runResult.StdErr}\nGenerated:\n{csharpCode}";
+                            }
+
+                            string actual = testCase.CompareAsSample ? NormalizeSampleOutput(runResult.StdOut) : NormalizeOutput(runResult.StdOut);
+                            string expected = testCase.CompareAsSample ? NormalizeSampleOutput(testCase.ExpectedOutput) : NormalizeOutput(testCase.ExpectedOutput);
+                            return string.Equals(actual, expected, StringComparison.Ordinal)
+                                ? null
+                                : $"{testCase.Name} ({configuration}): output mismatch\nExpected: {Escape(expected)}\nActual:   {Escape(actual)}\nGenerated:\n{csharpCode}";
+                        });
+                    }
                 }
             }
         }
@@ -1493,6 +1518,7 @@ internal static class TestRunner
         VerifyWarningDiagnostics(failures);
         VerifyRemovedGenericReadSurface(failures);
         VerifyHoistedValueBlocksAvoidThunks(failures);
+        GeneratedCodeTests.VerifyShapes(failures);
         VerifyCodeReviewRegressionShapes(failures);
         VerifyBugReviewRegressions(failures);
         VerifyCodeReviewDiagnostics(failures);
@@ -1514,8 +1540,10 @@ internal static class TestRunner
         await VerifyLanguageServerMalformedMessagesAsync(failures);
         await VerifyLanguageServerLocalHidesDotNetTypeAsync(failures);
         await VerifyLanguageServerDestructuringAndV07InferenceAsync(failures);
+        await VerifyLanguageServerEditingAsync(workspaceRoot, failures);
         await VerifyCliLargeStdinEarlyExitAsync(workspaceRoot, generatedRoot, failures);
         await VerifyCliTranspilePrintKeepsStdoutCleanAsync(workspaceRoot, generatedRoot, failures);
+        await CliDirectBuildTests.VerifyAsync(workspaceRoot, generatedRoot, failures);
 
         if (failures.Count > 0)
         {
@@ -4305,6 +4333,9 @@ internal static class TestRunner
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            // Generated programs read and write UTF-8 whatever the console code page is.
+            StandardInputEncoding = new UTF8Encoding(false),
+            StandardOutputEncoding = new UTF8Encoding(false),
             UseShellExecute = false,
             CreateNoWindow = true,
         };
@@ -4522,6 +4553,9 @@ internal static class TestRunner
             string escapedSource = JsonEncodedText.Encode(source).ToString();
             await SendAsync($"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"{_uri}\",\"version\":{version}}},\"contentChanges\":[{{\"text\":\"{escapedSource}\"}}]}}}}");
         }
+
+        // For a server that no longer answers; `DisposeAsync` still has to follow.
+        public void Kill() => _process.Kill();
 
         public async ValueTask DisposeAsync()
         {
