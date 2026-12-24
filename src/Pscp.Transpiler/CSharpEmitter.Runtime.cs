@@ -54,10 +54,26 @@ internal sealed partial class CSharpEmitter
             Add(PruneRuntimeClass(SequenceHelpersTemplate, name => verbose || UsesSequenceHelper(sequenceText, name)));
         }
 
+        // `__PscpWriter.WriteDouble` and `__PscpRender` refer to each other.
         string renderText = usedText;
-        if (verbose || renderText.Contains("__PscpRender.", StringComparison.Ordinal))
+        bool WritesDoubles() => usedText.Contains(".WriteDouble(", StringComparison.Ordinal);
+        if (verbose || renderText.Contains("__PscpRender.", StringComparison.Ordinal) || WritesDoubles())
         {
-            Add(PruneRuntimeClass(RenderTemplate, name => verbose || renderText.Contains("__PscpRender." + name + "(", StringComparison.Ordinal)));
+            Add(PruneRuntimeClass(RenderTemplate, name => verbose
+                || renderText.Contains("__PscpRender." + name + "(", StringComparison.Ordinal)
+                || (name == "formatDouble" && WritesDoubles())));
+        }
+
+        if (verbose || usedText.Contains("__PscpWriter", StringComparison.Ordinal))
+        {
+            bool writesDoubles = verbose || WritesDoubles();
+            bool writesIntegers = verbose || usedText.Contains(".WriteLong(", StringComparison.Ordinal);
+            Add(PruneRuntimeClass(WriterTemplate, name => name switch
+            {
+                "WriteDouble" => writesDoubles,
+                "WriteLong" => writesIntegers,
+                _ => true,
+            }));
         }
 
         if (verbose || usedText.Contains("__PscpOrder", StringComparison.Ordinal))
@@ -360,15 +376,31 @@ internal sealed partial class CSharpEmitter
         return builder.ToString();
     }
 
-    // `public static T[] sort<T>(...)` → `sort`; `private int _length;` → `_length`; `public Foo()` → `Foo`.
+    private static readonly Regex RuntimeMemberAttributePattern = new(@"^\[[^\]]*\]\s*(?=\S)", RegexOptions.CultureInvariant);
+    private static readonly Regex RuntimeNestedClassPattern = new(@"^[a-z ]*\bclass\s+([A-Za-z_][A-Za-z0-9_]*)", RegexOptions.CultureInvariant);
+
+    // `public static T[] sort<T>(...)` → `sort`; `private int _length;` → `_length`; `public Foo()` → `Foo`;
+    // `private static class Separator<T>` → `Separator`. An attribute on the same line is not part of the name.
     private static string GetRuntimeMemberName(string signature)
     {
+        signature = RuntimeMemberAttributePattern.Replace(signature, string.Empty);
+        if (RuntimeNestedClassPattern.Match(signature) is { Success: true } nested)
+        {
+            return nested.Groups[1].Value;
+        }
+
         if (signature.StartsWith("//", StringComparison.Ordinal) || signature.StartsWith("#", StringComparison.Ordinal) || signature.StartsWith("[", StringComparison.Ordinal))
         {
             return string.Empty;
         }
 
+        // The parameter list follows a name; a `(` after a space opens a tuple return type.
         int paren = signature.IndexOf('(');
+        while (paren > 0 && signature[paren - 1] == ' ')
+        {
+            paren = signature.IndexOf('(', paren + 1);
+        }
+
         int equals = signature.IndexOf(" = ", StringComparison.Ordinal);
         int semicolon = signature.IndexOf(';');
         int end = paren >= 0 && (equals < 0 || paren < equals) ? paren : equals >= 0 ? equals : semicolon >= 0 ? semicolon : signature.Length;
@@ -454,6 +486,8 @@ internal sealed partial class CSharpEmitter
         {
             public static readonly IComparer<T> Asc = Create();
             public static readonly IComparer<T> Desc = Comparer<T>.Create((left, right) => Asc.Compare(right, left));
+            // Whether equal values cannot be told apart, so that an unstable sort shows no difference (spec §24.6).
+            public static readonly bool EqualIsSame = __PscpOrderCore.EqualIsSame(typeof(T));
 
             private static IComparer<T> Create()
             {
@@ -476,6 +510,13 @@ internal sealed partial class CSharpEmitter
                     && (type.FullName ?? string.Empty).StartsWith("System.ValueTuple`", StringComparison.Ordinal)
                     && Array.Exists(type.GetGenericArguments(), NeedsOrdinal);
             }
+
+            public static bool EqualIsSame(Type type)
+                => (type.IsPrimitive && type != typeof(double) && type != typeof(float))
+                    || type.IsEnum
+                    || (type.IsGenericType
+                        && (type.FullName ?? string.Empty).StartsWith("System.ValueTuple`", StringComparison.Ordinal)
+                        && Array.TrueForAll(type.GetGenericArguments(), EqualIsSame));
 
             public int Compare(object? left, object? right)
             {

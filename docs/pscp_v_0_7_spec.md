@@ -2105,7 +2105,7 @@ Array.Sort(arr)      // 제자리 정렬 (pass-through .NET)
 - 단순한 형태는 direct loop로 낮춘다.
 - 복잡하거나 일반적인 형태는 helper를 쓸 수 있다.
 - hot path에서 LINQ fallback 남용 금지
-- `sort()`: 원소 타입이 기본 순서에서 서로 구별되지 않는 동점이 없는 타입(정수, `char`, `bool`)이면 불안정 정렬(`Array.Sort`)로 낮춰도 된다. 동점을 구별할 수 없으므로 안정성이 관측되지 않기 때문이다. 그 밖(`sortBy`, `sortWith`, `string`, 튜플, 사용자 타입의 `sort`)은 안정 정렬을 보장해야 한다(원래 위치를 보조 key로 쓰는 정렬 등).
+- `sort()`: 원소 타입이 기본 순서에서 동점인 두 값을 구별할 수 없는 타입(정수, `char`, `bool`, enum, 이런 타입으로만 이뤄진 튜플)이면 불안정 정렬(`Array.Sort`)로 낮춰도 된다. 안정성이 관측되지 않기 때문이다. `double`은 `0.0`과 `-0.0`이 동점이면서 구별되므로 `-0.0`이 없을 때만 그렇게 할 수 있다. `sortWith(T.asc)`와 `sortWith(T.desc)`도 같다. 그 밖(`sortBy`, 비교자를 직접 쓴 `sortWith`, `string`, 사용자 타입의 `sort`)은 안정 정렬을 보장해야 한다(원래 위치를 보조 key로 쓰는 정렬, merge sort 등).
 
 ---
 
