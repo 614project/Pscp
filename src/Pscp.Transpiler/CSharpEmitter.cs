@@ -18,6 +18,8 @@ internal sealed partial class CSharpEmitter
     // Names emitted as C# `const`. Integer arithmetic over constants only is a C# constant expression, which
     // the compiler checks for overflow (CS0220); PSCP arithmetic wraps (§8.1), so it is written `unchecked`.
     private readonly HashSet<string> _constNames = new(StringComparer.Ordinal);
+    // Those of them that may hold `int.MinValue` or `long.MinValue`, whose negation overflows.
+    private readonly HashSet<string> _minimumConstNames = new(StringComparer.Ordinal);
     private int _uncheckedDepth;
     private readonly Dictionary<string, DeclaredTypeShape> _declaredTypeShapes = new(StringComparer.Ordinal);
     private string _className = string.Empty;
@@ -342,7 +344,7 @@ internal sealed partial class CSharpEmitter
                 && IsConstInitializerCompatible(constTypeText, constType!))
             {
                 _writer.WriteLine($"public const {constTypeText} {name} = {constText};");
-                _constNames.Add(name);
+                RegisterConst(name, constTypeText, declaration.Initializer!);
             }
             else
             {
@@ -386,11 +388,11 @@ internal sealed partial class CSharpEmitter
             // `x % MOD` into a multiplication. C# rejects a division by a constant zero, which must stay a
             // run-time error, so a zero stays a field.
             if (TryGetConstDeclaration(declaration, out string? constTypeText, out string? constText)
-                && !(PscpSyntaxFacts.TryEvaluateIntegerConstant(declaration.Initializer!, out long constValue) && constValue == 0))
+                && (constTypeText is not ("int" or "long") || (TryEvaluateConst(constTypeText, declaration.Initializer!, out long constValue) && constValue != 0)))
             {
                 string constName = entries!.Single().Name;
                 _writer.WriteLine($"private const {constTypeText} {constName} = {constText};");
-                _constNames.Add(constName);
+                RegisterConst(constName, constTypeText!, declaration.Initializer!);
                 _hoistedConstants.Add(declaration);
                 continue;
             }
@@ -1207,8 +1209,29 @@ internal sealed partial class CSharpEmitter
         }
 
         _writer.WriteLine($"const {typeText} {name} = {initializerText};");
-        _constNames.Add(name);
+        RegisterConst(name, typeText!, declaration.Initializer!);
         return true;
+    }
+
+    private void RegisterConst(string name, string typeText, Expression initializer)
+    {
+        _constNames.Add(name);
+        if (typeText is "int" or "long"
+            && !(TryEvaluateConst(typeText, initializer, out long value) && value is not (int.MinValue or long.MinValue)))
+        {
+            _minimumConstNames.Add(name);
+        }
+    }
+
+    private static bool TryEvaluateConst(string typeText, Expression initializer, out long value)
+    {
+        bool evaluated = PscpSyntaxFacts.TryEvaluateIntegerConstant(initializer, out value);
+        if (typeText == "int")
+        {
+            value = unchecked((int)value);
+        }
+
+        return evaluated;
     }
 
     // Whether an immutable declaration can be a C# `const`, with the type and the value to write.

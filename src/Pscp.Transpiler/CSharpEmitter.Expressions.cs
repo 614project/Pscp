@@ -174,6 +174,15 @@ internal sealed partial class CSharpEmitter
             _ => false,
         };
 
+    private bool MayBeConstantMinimum(Expression expression)
+        => expression switch
+        {
+            LiteralExpression => false,
+            IdentifierExpression identifier => IsCSharpConstant(identifier)
+                && _minimumConstNames.Contains(_semantic?.GetReferenceRename(identifier) ?? identifier.Name),
+            _ => IsCSharpConstant(expression) && (_semantic?.GetExpressionType(expression) is not TypeSyntax type || IsIntegralType(type)),
+        };
+
     private string EmitPipeRight(Expression left, Expression right)
     {
         if (right is CallExpression call)
@@ -230,6 +239,12 @@ internal sealed partial class CSharpEmitter
             && TryGetTypeLikeText(compareToMember.Receiver, out string? comparableType))
         {
             return $"Comparer<{comparableType}>.Create((__pscp_l, __pscp_r) => {comparableType}.CompareTo(__pscp_r, __pscp_l))";
+        }
+
+        // Like binary constant arithmetic: C# rejects the negation of a constant minimum value.
+        if (_uncheckedDepth == 0 && unary.Operator == UnaryOperator.Negate && MayBeConstantMinimum(unary.Operand))
+        {
+            return $"unchecked(-{EmitExpression(unary.Operand)})";
         }
 
         return $"({EmitUnaryOperator(unary.Operator)}{EmitExpression(unary.Operand)})";
