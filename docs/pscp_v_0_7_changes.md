@@ -1405,6 +1405,7 @@ ans <=< cur
 - **입출력**: 정수와 실수 토큰을 버퍼에서 바로 해석하고, 출력은 UTF-8 바이트 버퍼에 바로 쓴다. `Console.Out`은 계속 같은 버퍼를 공유한다.
 - **정렬과 수학**: `sort`, `sortBy`, `sortWith`, `lowerBound`, `upperBound`, `double`의 `min`/`max`, 2^32보다 큰 홀수 modulus의 `pow`가 빨라졌다. 불안정 정렬을 쓸 수 있는 타입을 넓혔다(§24.6).
 - **버그 수정**: 최솟값 상수의 부호를 바꾸는 식(`let LOW = -2147483647 - 1` 다음의 `-LOW`)이 CS0220으로 실패하던 것.
+- **버그 수정**: 원소 타입이 .NET 호출에서 오는 배열과 튜플(`[0..<n -> _ do random.Next(9)]`, `(random.Next(9), 1)`)을 `object`로 만들던 것. `int[] a = [...].sort()`이 실행 중에 실패하고, `sum`, `map`, `(int, int)` 반환이 컴파일되지 않았다. 이제 C#이 타입을 추론한다.
 - **진단**: 조건 없는 `all`, `find`, `findIndex`, `findLastIndex`는 PSCP2507 오류다(부록 B.1).
 - **기존 코드 영향**: 조건 없는 `all`, `find`, `findIndex`, `findLastIndex`는 이제 PSCP 단계의 오류다. 이전에는 `all`이 값과 상관없이 `true`, `find`가 첫 원소였다.
 

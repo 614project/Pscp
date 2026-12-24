@@ -1342,7 +1342,7 @@ internal static class PscpSemanticAnalyzer
                 LiteralExpression literal => LiteralType(literal),
                 InterpolatedStringExpression interpolated => AnalyzeInterpolatedString(interpolated, scope),
                 IdentifierExpression identifier => AnalyzeIdentifier(identifier, scope),
-                TupleExpression tuple => new TupleTypeSyntax(tuple.Elements.Select(e => AnalyzeExpression(e, scope) ?? TypeName("object")).ToArray()) { ElementNames = tuple.ElementNames },
+                TupleExpression tuple => AnalyzeTuple(tuple, scope),
                 BlockExpression block => AnalyzeBlockLike(block.Block, scope),
                 IfExpression ifExpression => AnalyzeBranches(ifExpression, ifExpression.Condition, ifExpression.ThenExpression, ifExpression.ElseExpression, scope),
                 ConditionalExpression conditional => AnalyzeBranches(conditional, conditional.Condition, conditional.WhenTrue, conditional.WhenFalse, scope),
@@ -3045,10 +3045,20 @@ internal static class PscpSemanticAnalyzer
             return GetType(targetTypedNewArray);
         }
 
+        // Unknown (null) when an element is: its type comes from a .NET call, and C# infers the tuple type.
+        private TypeSyntax? AnalyzeTuple(TupleExpression tuple, Scope scope)
+        {
+            TypeSyntax?[] elements = tuple.Elements.Select(element => AnalyzeExpression(element, scope)).ToArray();
+            return elements.Contains(null)
+                ? null
+                : new TupleTypeSyntax(elements.Select(element => element!).ToArray()) { ElementNames = tuple.ElementNames };
+        }
+
         private TypeSyntax? AnalyzeCollection(CollectionExpression collection, Scope scope)
         {
             TypeSyntax? elementType = AnalyzeCollectionElements(collection, scope, null);
-            return collection.Elements.Count == 0 ? null : new ArrayTypeSyntax(elementType ?? TypeName("object"), 1);
+            // The element type stays unknown when it comes from a .NET call; C# infers it.
+            return elementType is null ? null : new ArrayTypeSyntax(elementType, 1);
         }
 
         // Spec §16.1: the element type is the common type of the elements (numeric promotion allowed).
@@ -3139,7 +3149,7 @@ internal static class PscpSemanticAnalyzer
             };
         }
 
-        private TypeSyntax AnalyzeGenerator(GeneratorExpression generator, Scope scope)
+        private TypeSyntax? AnalyzeGenerator(GeneratorExpression generator, Scope scope)
         {
             AnalyzeExpression(generator.Source, scope);
             Scope generatorScope = new(scope);
@@ -3157,7 +3167,7 @@ internal static class PscpSemanticAnalyzer
                 LambdaBlockBody blockBody => AnalyzeBlockLike(blockBody.Block, generatorScope),
                 _ => null,
             };
-            return new NamedTypeSyntax("IEnumerable", Immutable.List(bodyType ?? TypeName("object")));
+            return bodyType is null ? null : new NamedTypeSyntax("IEnumerable", Immutable.List(bodyType));
         }
 
         // A block used as a value: its type is the type of its tail expression or of its `return`.

@@ -1185,6 +1185,11 @@ internal sealed partial class CSharpEmitter
             return EmitSimpleCollectionExpression(collection, normalizedTargetType, elementHint);
         }
 
+        if (normalizedTargetType is null)
+        {
+            return EmitInferredCollection(collection);
+        }
+
         if (collection.Elements.Count == 1)
         {
             switch (collection.Elements[0])
@@ -1208,6 +1213,19 @@ internal sealed partial class CSharpEmitter
 
         return EmitGeneralCollectionMaterialization(collection, normalizedTargetType, elementHint);
     }
+
+    // An array whose element type only C# knows (`[0..<n -> _ do random.Next(9)]`): method type inference finds it.
+    // Every part is materialized before the next one, so effects run in source order.
+    private string EmitInferredCollection(CollectionExpression collection)
+        => collection.Elements
+            .Select(element => element switch
+            {
+                BuilderElement builder => $"__PscpSeq.toArray({EmitBuilderEnumerable(builder)})",
+                SpreadElement spread => $"__PscpSeq.toArray({EmitExpression(spread.Expression)})",
+                RangeElement range => $"__PscpSeq.toArray({EmitRangeEnumerable(range.Range, null)})",
+                _ => $"new[] {{ {EmitExpression(((ExpressionElement)element).Expression)} }}",
+            })
+            .Aggregate((left, right) => $"__PscpSeq.toArray(System.Linq.Enumerable.Concat({left}, {right}))");
 
     private string MaterializeCollection(string sequence, TypeSyntax? targetTypeHint)
     {

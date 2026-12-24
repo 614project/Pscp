@@ -9,7 +9,7 @@ internal static class GeneratedCodeTests
 {
     private const int BufferSize = 1 << 16;
 
-    public static IReadOnlyList<TestCase> Cases { get; } = [.. Constants(), .. NestedBuilders(), .. Input(), .. Output(), .. Sorting(), .. Numeric()];
+    public static IReadOnlyList<TestCase> Cases { get; } = [.. Constants(), .. NestedBuilders(), .. Input(), .. Output(), .. Sorting(), .. Numeric(), .. TypesFromDotNetCalls()];
 
     private static IEnumerable<TestCase> Constants()
     {
@@ -877,6 +877,103 @@ internal static class GeneratedCodeTests
             """,
             "",
             "42 42 42\n2 4 6\n2 4 6\n123456 123456 123456\n0 0 7\n1 3 6 10 15 21\n21\n0 1 3 6 10 15 21\nbb aa bb\n2\nb a b\n");
+    }
+
+    // `random.Next(k, k + 1)` is always `k`, but PSCP does not know its type.
+    private static IEnumerable<TestCase> TypesFromDotNetCalls()
+    {
+        yield return new(
+            "CollectionHelpersOnUnknownElementTypes",
+            """
+            let n = 4
+            let random = new Random(1)
+            int[] sorted = [0..<n -> i do random.Next(9 - i, 10 - i)].sort()
+            += sorted
+            List<int> source = [3, 1, 2]
+            int[] fromList = [source -> x do random.Next(x, x + 1)].sort()
+            += fromList
+            let plain = [0..<n -> i do random.Next(9 - i, 10 - i)]
+            += plain.sort()
+            += plain.map(x => x + 1)
+            += plain.Length
+            += plain[1] + 1
+            int[] reversed = [0..<n -> i do random.Next(i, i + 1)].reverse()
+            int[] distinct = [0..<n -> i do random.Next(i / 2, i / 2 + 1)].distinct()
+            += reversed
+            += distinct
+            int total = [0..<n -> i do random.Next(i, i + 1)].sum()
+            int most = [0..<n -> i do random.Next(i, i + 1)].max()
+            += (total, most)
+            += [0..<n -> i do random.Next(i, i + 1)].sortBy(x => -x)
+            += [0..<n -> i do random.Next(i, i + 1)].filter(x => x > 1).fold(0, (s, x) => s + x)
+            int[] listed = [random.Next(5, 6), random.Next(4, 5)].sort()
+            += listed
+            int[][] rows = [0..<2 -> i do [0..<3 -> j do random.Next(9 - i - j, 10 - i - j)].sort()]
+            += rows
+            int[] empty = [0..<0 -> i do random.Next(i, i + 1)].sort()
+            += empty.Length
+            double[] reals = [0..<3 -> i do Math.Sqrt((3 - i) * (3 - i))].sort()
+            += reals
+            """,
+            "",
+            "6 7 8 9\n1 2 3\n6 7 8 9\n10 9 8 7\n4\n9\n3 2 1 0\n0 1\n6 3\n3 2 1 0\n5\n4 5\n7 8 9\n6 7 8\n0\n1 2 3\n");
+
+        yield return new(
+            "CollectionsOfUnknownElementTypes",
+            """
+            let random = new Random(1)
+            List<int> source = [7, 8, 9]
+            let mixed = [random.Next(3, 4), ..source.GetRange(0, 2), 0..<2 -> i do random.Next(i, i + 1)]
+            += mixed
+            let table = [0..<2 -> i do [0..<2 -> j do random.Next(i + j, i + j + 1)]]
+            += table
+            += table[1][1] + 1
+            for row in table { += row }
+            let lazy = (0..<3 -> i do random.Next(i, i + 1))
+            += sum lazy
+            += max (0..<3 -> i do random.Next(i, i + 1))
+            += [source -> i, x do random.Next(i + x, i + x + 1)]
+            += [0..<2 -> i do { let t = random.Next(i, i + 1); random.Next(t, t + 1) }]
+            mut int order = 0
+            int next() { order += 1; random.Next(order, order + 1) }
+            += [next(), 0..<2 -> _ do random.Next(next(), order + 1), next()]
+            int[] made() { [0..<3 -> i do random.Next(i, i + 1)] }
+            int added(int[] xs) { sum xs }
+            += made()
+            += added([random.Next(1, 2)].reverse())
+            HashSet<int> set = [0..<3 -> i do random.Next(i / 2, i / 2 + 1)]
+            += set.Count
+            List<int[]> arrays = []
+            arrays += [random.Next(1, 2), random.Next(2, 3)]
+            += arrays
+            """,
+            "",
+            "3 7 8 0 1\n0 1\n1 2\n3\n0 1\n1 2\n3\n2\n7 9 11\n0 1\n1 2 3 4\n0 1 2\n1\n2\n1 2\n");
+
+        yield return new(
+            "TuplesWithUnknownElementTypes",
+            """
+            let random = new Random(1)
+            let p = (random.Next(1, 2), 5)
+            += p
+            += p.1 + p.2
+            let a, b = (random.Next(1, 2), 5)
+            += a + b
+            (int, int) pair() { (random.Next(1, 2), 7) }
+            += pair()
+            (int, int)[] sorted = [0..<3 -> i do (random.Next(9 - i, 10 - i), i)].sort()
+            += sorted
+            let ps = [0..<2 -> i do (random.Next(i, i + 1), i)]
+            += ps.map(x => x.1 + x.2)
+            ps -> (u, v) { += u + v }
+            let x, (y, z) = (1, (random.Next(1, 2), 3))
+            += x + y + z
+            List<(int, string)> list = []
+            list += (random.Next(1, 2), "a")
+            += list
+            """,
+            "",
+            "1 5\n6\n6\n1 7\n7 2\n8 1\n9 0\n0 2\n0\n2\n5\n1 a\n");
     }
 
     // Shapes of the generated C#: what the behavior of a run cannot show.
