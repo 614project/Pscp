@@ -6,8 +6,6 @@ namespace Pscp.Transpiler;
 // only when the program, or another kept member, refers to them by name (spec §31).
 internal sealed partial class CSharpEmitter
 {
-    private static readonly Regex RuntimeIdentifierPattern = new(@"[A-Za-z_][A-Za-z0-9_]*", RegexOptions.CultureInvariant);
-
     partial void EmitRuntimeHelpers()
     {
         string programText = _writer.ToString();
@@ -105,10 +103,9 @@ internal sealed partial class CSharpEmitter
     // every overload of that name.
     private static string PruneRuntimeClass(string template, Func<string, string, bool> isRoot)
     {
-        (string header, List<(string Name, string Text)> members, string footer) = SplitRuntimeClass(template);
-        string className = Regex.Match(header, @"(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)").Groups[1].Value;
+        RuntimeClass runtime = GetRuntimeClass(template);
+        IReadOnlyList<RuntimeMember> members = runtime.Members;
         bool[] kept = new bool[members.Count];
-        HashSet<string> keptNames = new(StringComparer.Ordinal);
         Queue<int> pending = new();
 
         void Keep(int index)
@@ -116,15 +113,14 @@ internal sealed partial class CSharpEmitter
             if (!kept[index])
             {
                 kept[index] = true;
-                keptNames.Add(members[index].Name);
                 pending.Enqueue(index);
             }
         }
 
         for (int i = 0; i < members.Count; i++)
         {
-            string name = members[i].Name;
-            if (name.Length == 0 || name == className || isRoot(name, GetRuntimeMemberKey(members[i].Text, name)))
+            RuntimeMember member = members[i];
+            if (member.Name.Length == 0 || member.Name == runtime.ClassName || isRoot(member.Name, member.Key))
             {
                 Keep(i);
             }
@@ -132,16 +128,7 @@ internal sealed partial class CSharpEmitter
 
         while (pending.Count > 0)
         {
-            int current = pending.Dequeue();
-            // The member's own name in its declaration is not a reference to its other overloads.
-            string code = StripRuntimeLiterals(members[current].Text);
-            Match declaration = Regex.Match(code, @"\b" + Regex.Escape(members[current].Name) + @"\b");
-            if (declaration.Success)
-            {
-                code = code.Remove(declaration.Index, declaration.Length);
-            }
-
-            HashSet<string> referenced = RuntimeIdentifierPattern.Matches(code).Select(match => match.Value).ToHashSet(StringComparer.Ordinal);
+            HashSet<string> referenced = members[pending.Dequeue()].References;
             for (int i = 0; i < members.Count; i++)
             {
                 if (!kept[i] && members[i].Name.Length > 0 && referenced.Contains(members[i].Name))
@@ -152,7 +139,7 @@ internal sealed partial class CSharpEmitter
         }
 
         System.Text.StringBuilder builder = new();
-        builder.Append(header);
+        builder.Append(runtime.Header);
         for (int i = 0; i < members.Count; i++)
         {
             if (kept[i])
@@ -161,8 +148,75 @@ internal sealed partial class CSharpEmitter
             }
         }
 
-        builder.Append(footer);
+        builder.Append(runtime.Footer);
         return builder.ToString();
+    }
+
+    // The templates are constants, so each is split once per process.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, RuntimeClass> RuntimeClasses = new(ReferenceEqualityComparer.Instance);
+
+    private static RuntimeClass GetRuntimeClass(string template)
+        => RuntimeClasses.GetOrAdd(template, static text =>
+        {
+            (string header, List<(string Name, string Text)> members, string footer) = SplitRuntimeClass(text);
+            return new RuntimeClass(header, members.Select(member => new RuntimeMember(member.Name, member.Text)).ToArray(), footer);
+        });
+
+    private sealed class RuntimeClass(string header, IReadOnlyList<RuntimeMember> members, string footer)
+    {
+        public string Header { get; } = header;
+
+        public IReadOnlyList<RuntimeMember> Members { get; } = members;
+
+        public string Footer { get; } = footer;
+
+        public string ClassName { get; } = Regex.Match(header, @"(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)").Groups[1].Value;
+    }
+
+    private sealed class RuntimeMember(string name, string text)
+    {
+        private string? _key;
+        private HashSet<string>? _references;
+
+        public string Name { get; } = name;
+
+        public string Text { get; } = text;
+
+        public string Key => _key ??= GetRuntimeMemberKey(Text, Name);
+
+        public HashSet<string> References => _references ??= CollectReferences();
+
+        // The member's own name in its declaration is not a reference to its other overloads.
+        private HashSet<string> CollectReferences()
+        {
+            HashSet<string> references = new(StringComparer.Ordinal);
+            string code = StripRuntimeLiterals(Text);
+            bool sawDeclaration = false;
+            for (int i = 0; i < code.Length; i++)
+            {
+                if (!char.IsAsciiLetter(code[i]) && code[i] != '_')
+                {
+                    continue;
+                }
+
+                int start = i;
+                while (i < code.Length && (char.IsAsciiLetterOrDigit(code[i]) || code[i] == '_'))
+                {
+                    i++;
+                }
+
+                string identifier = code[start..i];
+                if (!sawDeclaration && identifier == Name)
+                {
+                    sawDeclaration = true;
+                    continue;
+                }
+
+                references.Add(identifier);
+            }
+
+            return references;
+        }
     }
 
     // `public void writeln(int value) { ... }` → `writeln(int)`; members without parameters use their name.
@@ -175,13 +229,12 @@ internal sealed partial class CSharpEmitter
             signature = newline < 0 ? string.Empty : signature[(newline + 1)..].TrimStart();
         }
 
-        Match match = Regex.Match(signature, @"\b" + Regex.Escape(name) + @"\s*(?:<[^>]*>)?\s*\(");
-        if (!match.Success)
+        int open = FindRuntimeParameterList(signature, name);
+        if (open < 0)
         {
             return name;
         }
 
-        int open = match.Index + match.Length - 1;
         int depth = 0;
         int close = open;
         for (int i = open; i < signature.Length; i++)
@@ -211,6 +264,41 @@ internal sealed partial class CSharpEmitter
         }
 
         return $"{name}({string.Join(",", types)})";
+    }
+
+    // Index of the `(` after `name` or `name<...>`, or -1.
+    private static int FindRuntimeParameterList(string signature, string name)
+    {
+        for (int index = signature.IndexOf(name, StringComparison.Ordinal); index >= 0; index = signature.IndexOf(name, index + 1, StringComparison.Ordinal))
+        {
+            if (index > 0 && IsIdentifierCharacter(signature[index - 1]))
+            {
+                continue;
+            }
+
+            int end = SkipSpaces(signature, index + name.Length);
+            if (end < signature.Length && signature[end] == '<' && signature.IndexOf('>', end) is int close && close >= 0)
+            {
+                end = SkipSpaces(signature, close + 1);
+            }
+
+            if (end < signature.Length && signature[end] == '(')
+            {
+                return end;
+            }
+        }
+
+        return -1;
+
+        static int SkipSpaces(string text, int position)
+        {
+            while (position < text.Length && char.IsWhiteSpace(text[position]))
+            {
+                position++;
+            }
+
+            return position;
+        }
     }
 
     private static IEnumerable<string> SplitRuntimeParameters(string parameters)
@@ -243,7 +331,7 @@ internal sealed partial class CSharpEmitter
     }
 
     private static HashSet<string> GetRuntimeClassMemberNames(string template)
-        => SplitRuntimeClass(template).Members.Select(member => member.Name).Where(name => name.Length > 0).ToHashSet(StringComparer.Ordinal);
+        => GetRuntimeClass(template).Members.Select(member => member.Name).Where(name => name.Length > 0).ToHashSet(StringComparer.Ordinal);
 
     private static (string Header, List<(string Name, string Text)> Members, string Footer) SplitRuntimeClass(string template)
     {
@@ -289,7 +377,8 @@ internal sealed partial class CSharpEmitter
             {
                 string line = lines[index];
                 member.Append(line).Append('\n');
-                string code = line.TrimStart().StartsWith("#", StringComparison.Ordinal) ? string.Empty : StripRuntimeLiterals(line);
+                string stripped = StripRuntimeLiterals(line);
+                string code = line.TrimStart().StartsWith("#", StringComparison.Ordinal) ? string.Empty : stripped;
                 foreach (char ch in code)
                 {
                     if (ch == '{')
@@ -304,7 +393,7 @@ internal sealed partial class CSharpEmitter
                 }
 
                 index++;
-                string lineTrimmed = StripRuntimeLiterals(line).TrimEnd();
+                string lineTrimmed = stripped.TrimEnd();
                 if (depth == 0 && (opened ? lineTrimmed.EndsWith('}') || lineTrimmed.EndsWith(';') : lineTrimmed.EndsWith(';')))
                 {
                     break;

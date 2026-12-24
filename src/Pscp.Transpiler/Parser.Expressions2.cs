@@ -436,9 +436,7 @@ public sealed partial class Parser
             }
         }
 
-        Expression expression = allowComplexExpression && TryParseBareGeneratorExpression(out Expression? generator)
-            ? generator!
-            : allowComplexExpression ? ParseExpression() : ParsePostfix(allowLineLeadingMember: false);
+        Expression expression = allowComplexExpression ? ParseExpressionOrBareGenerator() : ParsePostfix(allowLineLeadingMember: false);
 
         return Mark(new ExpressionArgumentSyntax(name, modifier, expression), start);
     }

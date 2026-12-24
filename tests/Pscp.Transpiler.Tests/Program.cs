@@ -1343,6 +1343,7 @@ internal static partial class TestRunner
         List<string> failures = [];
         List<Func<Task<string?>>> runs = [];
         testCases.AddRange(LoadConformanceCases(workspaceRoot));
+        testCases.AddRange(NestingAndHelperCacheTests.RuntimeCases);
         testCases.AddRange(GeneratedCodeTests.Cases);
 
         string allCasesDirectory = Path.Combine(generatedRoot, "AllTestCases");
@@ -1525,6 +1526,7 @@ internal static partial class TestRunner
         VerifyConditionalAssignment(failures);
         VerifyIssueRegressionShapes(failures);
         VerifyAnalyzerFrontEndBindings(failures);
+        await NestingAndHelperCacheTests.VerifyAsync(workspaceRoot, failures);
         await VerifyLanguageServerCStyleForAndPatternVariableRenameAsync(failures);
         await VerifyLanguageServerDiagnosticsAndIntrinsicCompletionAsync(failures);
         await VerifyLanguageServerDotNetCompletionAsync(failures);

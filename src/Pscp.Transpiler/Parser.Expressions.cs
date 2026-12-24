@@ -1440,27 +1440,17 @@ public sealed partial class Parser
         return new LambdaExpressionBody(ParseExpression());
     }
 
-    private bool TryParseBareGeneratorExpression(out Expression? expression)
+    // `for x in xs do e`, `xs -> x do e` or a plain expression. The expression in front of `->` is parsed once.
+    private Expression ParseExpressionOrBareGenerator()
     {
-        int savedPosition = _position;
-        int savedDiagnostics = _diagnostics.Count;
-        expression = null;
-
+        int start = _position;
         if (Current.Kind == TokenKind.For)
         {
-            expression = Mark(ParseForGeneratorExpression(), savedPosition);
-            return true;
+            return Mark(ParseForGeneratorExpression(), start);
         }
 
-        Expression source = ParseExpression();
-        if (Match(TokenKind.Arrow))
-        {
-            expression = Mark(ParseArrowGeneratorExpression(source), savedPosition);
-            return true;
-        }
-
-        Restore(savedPosition, savedDiagnostics);
-        return false;
+        Expression expression = ParseExpression();
+        return Match(TokenKind.Arrow) ? Mark(ParseArrowGeneratorExpression(expression), start) : expression;
     }
 
     // Expression position `if` requires `else` (spec §12.1).
