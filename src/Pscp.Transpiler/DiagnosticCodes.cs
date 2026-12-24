@@ -62,6 +62,7 @@ public static class DiagnosticCodes
     public const string PostfixOnKnownCollection = "PSCP2504";
     public const string DiscardedHelperResult = "PSCP2505";
     public const string CultureOrderedStrings = "PSCP2506";
+    public const string MissingPredicate = "PSCP2507";
 
     // Types and members, deprecation, transition.
     public const string SurfaceTypeError = "PSCP2600";
@@ -131,6 +132,7 @@ public static class DiagnosticCodes
         [PostfixOnKnownCollection] = ("§26.2", "262-표"),
         [DiscardedHelperResult] = ("§24.4", "244-결과를-버리는-호출"),
         [CultureOrderedStrings] = ("§25.4", "254-net-정렬-컬렉션과-문자열"),
+        [MissingPredicate] = ("§24.3", "243-목록"),
         [SurfaceTypeError] = ("§34", "34-적합성"),
         [UnassignedImmutableField] = ("§28.2", "282-멤버"),
         [Deprecated] = ("부록 C", "부록-c-폐기-예정-목록"),

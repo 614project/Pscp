@@ -9,6 +9,8 @@ internal sealed partial class CSharpEmitter
     private readonly CodeWriter _writer = new();
     private readonly Stack<TypeDeclaration> _currentTypeStack = new();
     private readonly HashSet<DeclarationStatement> _hoistedGlobalDeclarations = [];
+    // The hoisted declarations written as `const` fields: they have no initialization statement.
+    private readonly HashSet<DeclarationStatement> _hoistedConstants = [];
     private readonly HashSet<string> _declaredTypeNames = new(StringComparer.Ordinal);
     private readonly HashSet<string> _declaredValueNames = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Stack<string>> _identifierAliases = new(StringComparer.Ordinal);
@@ -16,6 +18,8 @@ internal sealed partial class CSharpEmitter
     // Names emitted as C# `const`. Integer arithmetic over constants only is a C# constant expression, which
     // the compiler checks for overflow (CS0220); PSCP arithmetic wraps (§8.1), so it is written `unchecked`.
     private readonly HashSet<string> _constNames = new(StringComparer.Ordinal);
+    // Those of them that may hold `int.MinValue` or `long.MinValue`, whose negation overflows.
+    private readonly HashSet<string> _minimumConstNames = new(StringComparer.Ordinal);
     private int _uncheckedDepth;
     private readonly Dictionary<string, DeclaredTypeShape> _declaredTypeShapes = new(StringComparer.Ordinal);
     private string _className = string.Empty;
@@ -340,7 +344,7 @@ internal sealed partial class CSharpEmitter
                 && IsConstInitializerCompatible(constTypeText, constType!))
             {
                 _writer.WriteLine($"public const {constTypeText} {name} = {constText};");
-                _constNames.Add(name);
+                RegisterConst(name, constTypeText, declaration.Initializer!);
             }
             else
             {
@@ -377,6 +381,19 @@ internal sealed partial class CSharpEmitter
         {
             if (!TryGetFieldEntries(declaration, out IReadOnlyList<(string Name, TypeSyntax Type, Expression? Initializer)>? entries))
             {
+                continue;
+            }
+
+            // A constant that functions read (`let MOD = 998244353`) stays a C# constant, so that the JIT can turn
+            // `x % MOD` into a multiplication. C# rejects a division by a constant zero, which must stay a
+            // run-time error, so a zero stays a field.
+            if (TryGetConstDeclaration(declaration, out string? constTypeText, out string? constText)
+                && (constTypeText is not ("int" or "long") || (TryEvaluateConst(constTypeText, declaration.Initializer!, out long constValue) && constValue != 0)))
+            {
+                string constName = entries!.Single().Name;
+                _writer.WriteLine($"private const {constTypeText} {constName} = {constText};");
+                RegisterConst(constName, constTypeText!, declaration.Initializer!);
+                _hoistedConstants.Add(declaration);
                 continue;
             }
 
@@ -951,7 +968,7 @@ internal sealed partial class CSharpEmitter
     {
         foreach (Statement statement in block.Statements)
         {
-            if (statement is DeclarationStatement typeConstant && _typeVisibleConstants.Contains(typeConstant))
+            if (statement is DeclarationStatement constant && (_typeVisibleConstants.Contains(constant) || _hoistedConstants.Contains(constant)))
             {
                 continue;
             }
@@ -1186,6 +1203,42 @@ internal sealed partial class CSharpEmitter
 
     private bool TryEmitConstDeclaration(DeclarationStatement declaration, string name)
     {
+        if (!TryGetConstDeclaration(declaration, out string? typeText, out string? initializerText))
+        {
+            return false;
+        }
+
+        _writer.WriteLine($"const {typeText} {name} = {initializerText};");
+        RegisterConst(name, typeText!, declaration.Initializer!);
+        return true;
+    }
+
+    private void RegisterConst(string name, string typeText, Expression initializer)
+    {
+        _constNames.Add(name);
+        if (typeText is "int" or "long"
+            && !(TryEvaluateConst(typeText, initializer, out long value) && value is not (int.MinValue or long.MinValue)))
+        {
+            _minimumConstNames.Add(name);
+        }
+    }
+
+    private static bool TryEvaluateConst(string typeText, Expression initializer, out long value)
+    {
+        bool evaluated = PscpSyntaxFacts.TryEvaluateIntegerConstant(initializer, out value);
+        if (typeText == "int")
+        {
+            value = unchecked((int)value);
+        }
+
+        return evaluated;
+    }
+
+    // Whether an immutable declaration can be a C# `const`, with the type and the value to write.
+    private bool TryGetConstDeclaration(DeclarationStatement declaration, out string? typeText, out string? initializerText)
+    {
+        typeText = null;
+        initializerText = null;
         if (declaration.Mutability != MutabilityKind.Immutable
             || declaration.Initializer is null
             || declaration.Targets.Count != 1
@@ -1195,7 +1248,7 @@ internal sealed partial class CSharpEmitter
             return false;
         }
 
-        if (!TryGetConstInitializer(declaration.Initializer, out string? initializerText, out string? literalType)
+        if (!TryGetConstInitializer(declaration.Initializer, out initializerText, out string? literalType)
             || literalType is null)
         {
             return false;
@@ -1203,15 +1256,8 @@ internal sealed partial class CSharpEmitter
 
         TypeSyntax? effectiveType = NormalizeSizedTypeOrNull(declaration.ExplicitType)
             ?? NormalizeSizedTypeOrNull(_semantic?.GetExpressionType(declaration.Initializer));
-        string? typeText = effectiveType is null ? literalType : TryGetConstTypeText(effectiveType);
-        if (typeText is null || !IsConstInitializerCompatible(typeText, literalType))
-        {
-            return false;
-        }
-
-        _writer.WriteLine($"const {typeText} {name} = {initializerText};");
-        _constNames.Add(name);
-        return true;
+        typeText = effectiveType is null ? literalType : TryGetConstTypeText(effectiveType);
+        return typeText is not null && IsConstInitializerCompatible(typeText, literalType);
     }
 
     private bool TryGetConstInitializer(Expression expression, out string? initializerText, out string? literalType)
@@ -2049,7 +2095,7 @@ internal sealed partial class CSharpEmitter
                     string itemName = ChooseBindingName(builderElement.ItemTarget, "item");
                     string? indexName = builderElement.IndexTarget is null ? null : ChooseBindingName(builderElement.IndexTarget, "index");
                     string valueExpression = EmitLambdaBodyExpression(builderElement.Body, builderElement.IndexTarget, indexName, builderElement.ItemTarget, itemName);
-                    _writer.WriteLine(EmitLoopOverSource(builderElement.Source, itemName, addCall(valueExpression), indexName));
+                    _writer.WriteLine(EmitLoopOverSource(builderElement.Source, itemName, UseValue(valueExpression, addCall), indexName));
                     break;
                 }
             }
@@ -2121,6 +2167,9 @@ internal sealed partial class CSharpEmitter
             string valueName = NextTemporary("value");
             _writer.WriteLine($"bool {hasValueName} = false;");
             _writer.WriteLine($"{typeText} {name} = default!;");
+            string ValueStatement(string valueExpression)
+                => UseValue(valueExpression, value => $"var {valueName} = {value}; if (!{hasValueName} || {EmitPreferredComparison(valueName, name, declaredType, preferLower: intrinsicName == "min")}) {{ {name} = {valueName}; {hasValueName} = true; }}");
+
             if (minMaxSource is GeneratorExpression minMaxGenerator)
             {
                 string? indexName = minMaxGenerator.IndexTarget is null ? null : ChooseBindingName(minMaxGenerator.IndexTarget, "index");
@@ -2130,10 +2179,10 @@ internal sealed partial class CSharpEmitter
                     indexName,
                     minMaxGenerator.ItemTarget,
                     itemName,
-                    valueExpression => $"var {valueName} = {valueExpression}; if (!{hasValueName} || {EmitPreferredComparison(valueName, name, declaredType, preferLower: intrinsicName == "min")}) {{ {name} = {valueName}; {hasValueName} = true; }}",
+                    ValueStatement,
                     out string loweredLoopBody)
                     ? loweredLoopBody
-                    : $"var {valueName} = {EmitLambdaBodyExpression(minMaxGenerator.Body, minMaxGenerator.IndexTarget, indexName, minMaxGenerator.ItemTarget, itemName)}; if (!{hasValueName} || {EmitPreferredComparison(valueName, name, declaredType, preferLower: intrinsicName == "min")}) {{ {name} = {valueName}; {hasValueName} = true; }}";
+                    : ValueStatement(EmitLambdaBodyExpression(minMaxGenerator.Body, minMaxGenerator.IndexTarget, indexName, minMaxGenerator.ItemTarget, itemName));
                 _writer.WriteLine(EmitLoopOverSource(minMaxGenerator.Source, itemName, loopBody, indexName));
             }
             else
@@ -2181,7 +2230,7 @@ internal sealed partial class CSharpEmitter
             _writer.WriteLine($"bool {hasValueName} = false;");
             _writer.WriteLine($"{typeText} {name} = default!;");
             _writer.WriteLine($"{EmitType(keyType)} {bestKeyName} = default!;");
-            _writer.WriteLine(EmitLoopOverSource(minBySource!, itemName, $"var {keyName} = {selectorExpression}; if (!{hasValueName} || {EmitPreferredComparison(keyName, bestKeyName, keyType, preferLower: intrinsicName == "minBy")}) {{ {name} = {itemName}; {bestKeyName} = {keyName}; {hasValueName} = true; }}"));
+            _writer.WriteLine(EmitLoopOverSource(minBySource!, itemName, UseValue(selectorExpression, value => $"var {keyName} = {value}; if (!{hasValueName} || {EmitPreferredComparison(keyName, bestKeyName, keyType, preferLower: intrinsicName == "minBy")}) {{ {name} = {itemName}; {bestKeyName} = {keyName}; {hasValueName} = true; }}")));
             EmitDebugEmptySequenceCheckStatement(hasValueName);
             return true;
         }
@@ -2194,32 +2243,32 @@ internal sealed partial class CSharpEmitter
             {
                 case "count":
                     _writer.WriteLine($"{typeText} {name} = 0;");
-                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, $"if ({predicateExpression}) {{ {name}++; }}"));
+                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {name}++; }}")));
                     return true;
                 case "any":
                     _writer.WriteLine($"{typeText} {name} = false;");
-                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, $"if ({predicateExpression}) {{ {name} = true; break; }}"));
+                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {name} = true; break; }}")));
                     return true;
                 case "all":
                     _writer.WriteLine($"{typeText} {name} = true;");
-                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, $"if (!({predicateExpression})) {{ {name} = false; break; }}"));
+                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, UseValue(predicateExpression, value => $"if (!({value})) {{ {name} = false; break; }}")));
                     return true;
                 case "find":
                     _writer.WriteLine($"{typeText} {name} = default!;");
-                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, $"if ({predicateExpression}) {{ {name} = {itemName}; break; }}"));
+                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {name} = {itemName}; break; }}")));
                     return true;
                 case "findIndex":
                 {
                     string indexName = NextTemporary("index");
                     _writer.WriteLine($"{typeText} {name} = -1;");
-                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, $"if ({predicateExpression}) {{ {name} = {indexName}; break; }}", indexName));
+                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {name} = {indexName}; break; }}"), indexName));
                     return true;
                 }
                 case "findLastIndex":
                 {
                     string indexName = NextTemporary("index");
                     _writer.WriteLine($"{typeText} {name} = -1;");
-                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, $"if ({predicateExpression}) {{ {name} = {indexName}; }}", indexName));
+                    _writer.WriteLine(EmitLoopOverSource(predicateSource!, itemName, UseValue(predicateExpression, value => $"if ({value}) {{ {name} = {indexName}; }}"), indexName));
                     return true;
                 }
             }
@@ -2289,7 +2338,7 @@ internal sealed partial class CSharpEmitter
                 _writer.WriteLine(EmitLoopOverSource(
                     aggregation.Source,
                     itemName,
-                    EmitAggregationBodyValueStatement(aggregation.Body, prefix, wherePrefix, valueExpression => $"if ({valueExpression}) {{ {name}++; }}"),
+                    EmitAggregationBodyValueStatement(aggregation.Body, prefix, wherePrefix, valueExpression => UseValue(valueExpression, value => $"if ({value}) {{ {name}++; }}")),
                     indexName));
                 return true;
             case "min":
@@ -2306,7 +2355,7 @@ internal sealed partial class CSharpEmitter
                         aggregation.Body,
                         prefix,
                         wherePrefix,
-                        valueExpression => $"var {valueName} = {valueExpression}; if (!{hasValueName} || {EmitPreferredComparison(valueName, name, declaredType, preferLower: aggregation.AggregatorName == "min")}) {{ {name} = {valueName}; {hasValueName} = true; }}"),
+                        valueExpression => UseValue(valueExpression, value => $"var {valueName} = {value}; if (!{hasValueName} || {EmitPreferredComparison(valueName, name, declaredType, preferLower: aggregation.AggregatorName == "min")}) {{ {name} = {valueName}; {hasValueName} = true; }}")),
                     indexName));
                 EmitDebugEmptySequenceCheckStatement(hasValueName);
                 return true;
