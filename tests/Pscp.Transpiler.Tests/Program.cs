@@ -16,12 +16,28 @@ internal sealed record TestCase(string Name, string Source, string Input, string
 
 internal static class Program
 {
-    public static Task<int> Main()
-        => TestRunner.RunAsync();
+    // `cli` runs only the tests of `pscp run` / `pscp test` builds, which also run on Windows in CI.
+    public static Task<int> Main(string[] args)
+        => args is ["cli"] ? TestRunner.RunCliAsync() : TestRunner.RunAsync();
 }
 
 internal static class TestRunner
 {
+    public static async Task<int> RunCliAsync()
+    {
+        string workspaceRoot = FindWorkspaceRoot();
+        List<string> failures = [];
+        await CliDirectBuildTests.VerifyAsync(workspaceRoot, Path.Combine(workspaceRoot, ".generated-tests"), failures);
+        foreach (string failure in failures)
+        {
+            Console.Error.WriteLine(new string('-', 80));
+            Console.Error.WriteLine(failure);
+        }
+
+        Console.WriteLine(failures.Count == 0 ? "All CLI build tests passed." : $"{failures.Count} CLI build tests failed.");
+        return failures.Count == 0 ? 0 : 1;
+    }
+
     public static async Task<int> RunAsync()
     {
         string workspaceRoot = FindWorkspaceRoot();
@@ -1514,6 +1530,7 @@ internal static class TestRunner
         await VerifyLanguageServerDestructuringAndV07InferenceAsync(failures);
         await VerifyCliLargeStdinEarlyExitAsync(workspaceRoot, generatedRoot, failures);
         await VerifyCliTranspilePrintKeepsStdoutCleanAsync(workspaceRoot, generatedRoot, failures);
+        await CliDirectBuildTests.VerifyAsync(workspaceRoot, generatedRoot, failures);
 
         if (failures.Count > 0)
         {
