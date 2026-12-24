@@ -12,6 +12,9 @@ internal sealed record TestCase(string Name, string Source, string Input, string
 
     // Compare like `pscp test` (guide §14.5): trailing spaces of a line and trailing blank lines are ignored.
     public bool CompareAsSample { get; init; }
+
+    // The program tests a check that only Debug builds make (spec §29.2).
+    public bool DebugOnly { get; init; }
 }
 
 internal static class Program
@@ -1324,6 +1327,7 @@ internal static class TestRunner
         List<string> failures = [];
         List<Func<Task<string?>>> runs = [];
         testCases.AddRange(LoadConformanceCases(workspaceRoot));
+        testCases.AddRange(GeneratedCodeTests.Cases);
 
         string allCasesDirectory = Path.Combine(generatedRoot, "AllTestCases");
         if (Directory.Exists(allCasesDirectory))
@@ -1396,38 +1400,43 @@ internal static class TestRunner
             string projectPath = Path.Combine(allCasesDirectory, "AllTestCases.csproj");
             await File.WriteAllTextAsync(projectPath, projectFile, Encoding.UTF8);
 
-            ProcessResult buildResult = await RunDotnetAsync(
-                $"build \"{projectPath}\" -nologo -v q -clp:NoSummary",
-                allCasesDirectory,
-                string.Empty);
+            // Release builds take fast paths that Debug builds replace with checks, so every case runs in both.
+            foreach (string configuration in new[] { "Debug", "Release" })
+            {
+                ProcessResult buildResult = await RunDotnetAsync(
+                    $"build \"{projectPath}\" -c {configuration} -nologo -v q -clp:NoSummary",
+                    allCasesDirectory,
+                    string.Empty);
 
-            if (buildResult.ExitCode != 0)
-            {
-                failures.Add($"AllTestCases: generated C# failed to compile\n{buildResult.StdOut}\n{buildResult.StdErr}");
-            }
-            else
-            {
-                string assemblyPath = Path.Combine(allCasesDirectory, "bin", "Debug", "net10.0", "AllTestCases.dll");
-                foreach ((TestCase testCase, string safeName, string csharpCode) in compiledCases)
+                if (buildResult.ExitCode != 0)
                 {
-                    runs.Add(async () =>
+                    failures.Add($"AllTestCases ({configuration}): generated C# failed to compile\n{buildResult.StdOut}\n{buildResult.StdErr}");
+                }
+                else
+                {
+                    string assemblyPath = Path.Combine(allCasesDirectory, "bin", configuration, "net10.0", "AllTestCases.dll");
+                    foreach ((TestCase testCase, string safeName, string csharpCode) in compiledCases)
                     {
-                        ProcessResult runResult = await RunDotnetAsync(
-                            $"\"{assemblyPath}\" \"{safeName}\"",
-                            allCasesDirectory,
-                            testCase.Input);
-
-                        if (runResult.ExitCode != 0)
+                        if (testCase.DebugOnly && configuration != "Debug") continue;
+                        runs.Add(async () =>
                         {
-                            return $"{testCase.Name}: generated program failed\nSTDOUT:\n{runResult.StdOut}\nSTDERR:\n{runResult.StdErr}\nGenerated:\n{csharpCode}";
-                        }
+                            ProcessResult runResult = await RunDotnetAsync(
+                                $"\"{assemblyPath}\" \"{safeName}\"",
+                                allCasesDirectory,
+                                testCase.Input);
 
-                        string actual = testCase.CompareAsSample ? NormalizeSampleOutput(runResult.StdOut) : NormalizeOutput(runResult.StdOut);
-                        string expected = testCase.CompareAsSample ? NormalizeSampleOutput(testCase.ExpectedOutput) : NormalizeOutput(testCase.ExpectedOutput);
-                        return string.Equals(actual, expected, StringComparison.Ordinal)
-                            ? null
-                            : $"{testCase.Name}: output mismatch\nExpected: {Escape(expected)}\nActual:   {Escape(actual)}\nGenerated:\n{csharpCode}";
-                    });
+                            if (runResult.ExitCode != 0)
+                            {
+                                return $"{testCase.Name} ({configuration}): generated program failed\nSTDOUT:\n{runResult.StdOut}\nSTDERR:\n{runResult.StdErr}\nGenerated:\n{csharpCode}";
+                            }
+
+                            string actual = testCase.CompareAsSample ? NormalizeSampleOutput(runResult.StdOut) : NormalizeOutput(runResult.StdOut);
+                            string expected = testCase.CompareAsSample ? NormalizeSampleOutput(testCase.ExpectedOutput) : NormalizeOutput(testCase.ExpectedOutput);
+                            return string.Equals(actual, expected, StringComparison.Ordinal)
+                                ? null
+                                : $"{testCase.Name} ({configuration}): output mismatch\nExpected: {Escape(expected)}\nActual:   {Escape(actual)}\nGenerated:\n{csharpCode}";
+                        });
+                    }
                 }
             }
         }
@@ -1492,6 +1501,7 @@ internal static class TestRunner
         VerifyWarningDiagnostics(failures);
         VerifyRemovedGenericReadSurface(failures);
         VerifyHoistedValueBlocksAvoidThunks(failures);
+        GeneratedCodeTests.VerifyShapes(failures);
         VerifyCodeReviewRegressionShapes(failures);
         VerifyBugReviewRegressions(failures);
         VerifyCodeReviewDiagnostics(failures);
@@ -4303,6 +4313,9 @@ internal static class TestRunner
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            // Generated programs read and write UTF-8 whatever the console code page is.
+            StandardInputEncoding = new UTF8Encoding(false),
+            StandardOutputEncoding = new UTF8Encoding(false),
             UseShellExecute = false,
             CreateNoWindow = true,
         };
