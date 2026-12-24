@@ -2106,29 +2106,32 @@ internal sealed partial class CSharpEmitter
         }
 
         string target = EmitAssignmentTarget(assignment.Target);
-        string value = EmitExpression(assignment.Value);
+
+        // Emitted only by the arm that uses it: a chain such as `a = b = c = 0` would otherwise emit each value twice
+        // per level, once here and once as an ordinary assignment.
+        string Value() => EmitExpression(assignment.Value);
         emitted = named.Name switch
         {
             "List" or "System.Collections.Generic.List" when assignment.Operator == AssignmentOperator.AddAssign
-                => $"{target}.Add({value})",
+                => $"{target}.Add({Value()})",
             "LinkedList" or "System.Collections.Generic.LinkedList" when assignment.Operator == AssignmentOperator.AddAssign
-                => $"{target}.AddLast({value})",
+                => $"{target}.AddLast({Value()})",
             "HashSet" or "System.Collections.Generic.HashSet" when assignment.Operator == AssignmentOperator.AddAssign
-                => $"{target}.Add({value})",
+                => $"{target}.Add({Value()})",
             "HashSet" or "System.Collections.Generic.HashSet" when assignment.Operator == AssignmentOperator.SubtractAssign
-                => $"{target}.Remove({value})",
+                => $"{target}.Remove({Value()})",
             "SortedSet" or "System.Collections.Generic.SortedSet" when assignment.Operator == AssignmentOperator.AddAssign
-                => $"{target}.Add({value})",
+                => $"{target}.Add({Value()})",
             "SortedSet" or "System.Collections.Generic.SortedSet" when assignment.Operator == AssignmentOperator.SubtractAssign
-                => $"{target}.Remove({value})",
+                => $"{target}.Remove({Value()})",
             "Dictionary" or "System.Collections.Generic.Dictionary" when assignment.Operator == AssignmentOperator.AddAssign
                 => EmitDictionaryAdd(target, assignment.Value),
             "Dictionary" or "System.Collections.Generic.Dictionary" when assignment.Operator == AssignmentOperator.SubtractAssign
-                => $"{target}.Remove({value})",
+                => $"{target}.Remove({Value()})",
             "Queue" or "System.Collections.Generic.Queue" when assignment.Operator == AssignmentOperator.AddAssign
-                => $"{target}.Enqueue({value})",
+                => $"{target}.Enqueue({Value()})",
             "Stack" or "System.Collections.Generic.Stack" when assignment.Operator == AssignmentOperator.AddAssign
-                => $"{target}.Push({value})",
+                => $"{target}.Push({Value()})",
             "PriorityQueue" or "System.Collections.Generic.PriorityQueue" when assignment.Operator == AssignmentOperator.AddAssign
                 => EmitPriorityQueueEnqueue(target, assignment.Value),
             _ => null,

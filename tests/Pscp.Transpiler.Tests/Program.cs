@@ -1324,6 +1324,7 @@ internal static class TestRunner
         List<string> failures = [];
         List<Func<Task<string?>>> runs = [];
         testCases.AddRange(LoadConformanceCases(workspaceRoot));
+        testCases.AddRange(NestingAndHelperCacheTests.RuntimeCases);
 
         string allCasesDirectory = Path.Combine(generatedRoot, "AllTestCases");
         if (Directory.Exists(allCasesDirectory))
@@ -1499,6 +1500,7 @@ internal static class TestRunner
         VerifyConditionalAssignment(failures);
         VerifyIssueRegressionShapes(failures);
         VerifyAnalyzerFrontEndBindings(failures);
+        await NestingAndHelperCacheTests.VerifyAsync(workspaceRoot, failures);
         await VerifyLanguageServerCStyleForAndPatternVariableRenameAsync(failures);
         await VerifyLanguageServerDiagnosticsAndIntrinsicCompletionAsync(failures);
         await VerifyLanguageServerDotNetCompletionAsync(failures);
